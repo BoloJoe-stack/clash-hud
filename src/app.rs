@@ -33,7 +33,7 @@ pub struct Snapshot {
     pub auto_switch: bool,
     /// 系统代理开关状态（真实值由 worker 每轮从注册表读取，不写进 config）。
     pub system_proxy: bool,
-    /// Clash Verge 主程序是否在运行（T4 填）。
+    /// Clash Verge 主程序是否在运行（worker 每轮按进程名枚举刷新；false 时置灰「自动切换」「系统代理」）。
     pub clash_running: bool,
     /// 状态行文字（优先级规则见 SPEC）。
     pub status: String,
@@ -78,7 +78,7 @@ pub enum Command {
     ToggleAutoSwitch(bool),
     /// 用户点了「系统代理」，参数为 UI 侧目标状态（worker 以注册表真实值取反为准）。
     ToggleSystemProxy(bool),
-    /// 用户点了「Clash」，参数为目标状态（true=启动）。
+    /// 用户点了「Clash」，参数为 UI 侧目标状态（true=启动；worker 以执行时真实运行态为准取反）。
     ToggleClash(bool),
     /// 立即执行一轮检测。
     RefreshNow,

@@ -1,14 +1,16 @@
 //! 后台工作线程：周期探活 mihomo 控制端口、读取「节点选择」当前节点、测延迟并更新快照；
-//! 同时每轮读取 Windows 系统代理注册表真实状态，并执行「系统代理」开关命令（#3）。
+//! 同时每轮读取 Windows 系统代理注册表真实状态（#3）、检测 Clash Verge 进程并执行其启停开关（#4）。
 //!
-//! 每轮只写本 ticket 拥有的字段（`node_name` / `delay_ms` / `port_reachable` / `status` /
-//! `switching` / `system_proxy`），不改 `auto_switch` / `clash_running`（分别由 #5/#4 接手）。
+//! 状态优先级（SPEC）：Clash 未运行 > 外部控制端口不可用 > 候选池全部不可用 > 已切到 X（#5）> 监控中。
+//! Clash 未运行时短路（不连 9097），但仍刷新 `system_proxy` 真实值；`auto_switch` 的真实逻辑归 #5。
 
 use crate::app::{AppShared, Command};
+use crate::clash_proc;
 use crate::config::Config;
 use crate::log;
 use crate::mihomo::{self, MihomoClient, MihomoError};
 use crate::sysproxy;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -17,10 +19,24 @@ use std::time::{Duration, Instant};
 pub const STATUS_MONITORING: &str = "监控中";
 /// 控制端口不可达 / 401 / 超时 / HTTP 错误时的状态提示（下一轮自动重试）。
 pub const STATUS_OPEN_CONTROLLER: &str = "请在 Clash Verge 打开外部控制（127.0.0.1:9097）";
+/// Clash Verge 主程序未运行时的状态文字（最高优先级）。
+pub const STATUS_CLASH_NOT_RUNNING: &str = "Clash 未运行";
+/// 点击「Clash」启动后、等待控制端口期间的过渡状态文字。
+pub const STATUS_CLASH_STARTING: &str = "正在启动 Clash Verge…";
 /// 系统代理写注册表失败时的状态行前缀（后接可读原因；下一轮或下次刷新后恢复常态）。
 pub const STATUS_PROXY_ERROR_PREFIX: &str = "系统代理设置失败：";
+/// 启动 Clash Verge 失败时的状态行前缀。
+pub const STATUS_CLASH_START_ERROR_PREFIX: &str = "Clash 启动失败：";
+/// 结束 Clash Verge 失败时的状态行前缀。
+pub const STATUS_CLASH_STOP_ERROR_PREFIX: &str = "结束 Clash 失败：";
 
 const SLEEP_STEP: Duration = Duration::from_millis(100);
+/// 拉起 Clash Verge 后等待控制端口可达的上限。
+const START_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// 等待控制端口期间的轮询步进。
+const START_POLL_STEP: Duration = Duration::from_millis(100);
+/// 单次控制端口 TCP 可达性检查的超时。
+const PORT_CHECK_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// 工作线程跨轮次的日志去重状态（避免每 30s 刷屏）。
 #[derive(Debug, Default)]
@@ -30,6 +46,7 @@ pub struct WorkerState {
     last_delay_ok: Option<bool>,
     last_error: Option<String>,
     last_system_proxy: Option<bool>,
+    last_clash_running: Option<bool>,
 }
 
 /// 一轮探测的结果（供测试与后续 #5 复用）。
@@ -50,29 +67,86 @@ struct Probe {
 
 /// 启动后台工作线程。主线程退出前发 `Command::Exit` 并 `join` 该句柄。
 pub fn spawn(shared: Arc<AppShared>) -> JoinHandle<()> {
+    spawn_with(shared, clash_proc::is_running)
+}
+
+/// 可注入「Clash 是否运行」探测的启动入口（单测用，避免依赖本机真实 Clash 状态）。
+fn spawn_with<F>(shared: Arc<AppShared>, is_clash_running: F) -> JoinHandle<()>
+where
+    F: Fn() -> bool + Send + 'static,
+{
     thread::Builder::new()
         .name("clash-hud-worker".to_string())
-        .spawn(move || worker_loop(shared))
+        .spawn(move || worker_loop_with(shared, is_clash_running))
         .expect("启动后台工作线程失败")
 }
 
-fn worker_loop(shared: Arc<AppShared>) {
+fn worker_loop_with<F>(shared: Arc<AppShared>, is_clash_running: F)
+where
+    F: Fn() -> bool,
+{
     let mut state = WorkerState::default();
     let mut due = Instant::now();
+    let mut pending: Option<Command> = None;
 
     loop {
         // 处理命令队列：Exit 立即退出；RefreshNow 立即跑一轮；系统代理开关立即写注册表并回写快照；
-        // Clash 开关暂按 T2 约定触发一次重跑覆盖 UI 占位（#4 接真实启停）；
+        // Clash 开关按执行时真实运行态启停（启动时在其中分步等待控制端口，期间仍处理命令）；
         // 自动切换开关由 UI 侧维护 config/快照（#5 接真实逻辑）。
         let mut refresh = false;
-        while let Some(cmd) = shared.poll_command() {
+        loop {
+            let Some(cmd) = pending.take().or_else(|| shared.poll_command()) else {
+                break;
+            };
             match cmd {
                 Command::Exit => {
                     log::info("后台工作线程收到退出命令");
                     return;
                 }
                 Command::RefreshNow => refresh = true,
-                Command::ToggleClash(_) => refresh = true,
+                Command::ToggleClash(_desired) => {
+                    // 设计说明：与 ToggleSystemProxy 一致，不信 UI 传来的目标布尔值，
+                    // 按 worker 执行时的真实运行态决定方向（运行中 → 停止；未运行 → 启动），
+                    // 避免快照过时/上次失败后点一下没反应或反向操作。
+                    if clash_proc::is_running() {
+                        let report = stop_clash(&shared, &mut state);
+                        if report.still_running {
+                            refresh = true;
+                        }
+                    } else {
+                        let exe_path = shared
+                            .config
+                            .lock()
+                            .map(|cfg| cfg.clash_exe_path.clone())
+                            .unwrap_or_default();
+                        let outcome = start_clash_and_wait(&shared, &exe_path, || {
+                            shared.poll_command()
+                        });
+                        match outcome {
+                            StartOutcome::Ready => {
+                                state.last_clash_running = Some(true);
+                                refresh = true;
+                            }
+                            StartOutcome::Timeout => {
+                                state.last_clash_running = Some(clash_proc::is_running());
+                            }
+                            StartOutcome::Exited => {
+                                state.last_clash_running = Some(false);
+                                reset_round_state(&mut state);
+                            }
+                            StartOutcome::Failed(_) => {}
+                            StartOutcome::Interrupted(cmd) => {
+                                // 启动等待期间收到的新命令：若仍是「启动」方向的重复点击（进程可能
+                                // 尚未出现在快照里）则忽略，避免重复拉起；其余命令交回主循环处理。
+                                let duplicate_start = matches!(cmd, Command::ToggleClash(_))
+                                    && !clash_proc::is_running();
+                                if !duplicate_start {
+                                    pending = Some(cmd);
+                                }
+                            }
+                        }
+                    }
+                }
                 Command::ToggleAutoSwitch(_) => {}
                 Command::ToggleSystemProxy(_desired) => {
                     // 设计说明：不信 UI 传来的目标布尔值，按执行时注册表真实值取反，
@@ -87,7 +161,7 @@ fn worker_loop(shared: Arc<AppShared>) {
         }
 
         if Instant::now() >= due {
-            let _ = run_round(&shared, &mut state);
+            let _ = run_round_with(&shared, &mut state, &is_clash_running);
             let interval_secs = shared
                 .config
                 .lock()
@@ -177,13 +251,369 @@ where
     }
 }
 
-/// 执行一轮：探活 → 读当前节点 → 如为具体节点则测延迟 → 读系统代理真实状态 → 写快照 + 日志。
-pub fn run_round(shared: &AppShared, state: &mut WorkerState) -> RoundOutcome {
+/// 停止 Clash Verge 的结果（供日志/快照更新与单测断言）。
+#[derive(Debug, PartialEq, Eq)]
+pub struct StopReport {
+    /// 停止前系统代理是否开着并被成功关闭。
+    pub proxy_turned_off: bool,
+    /// 停止前系统代理开着但关闭失败时的可读原因（此时仍继续停止 Clash）。
+    pub proxy_error: Option<String>,
+    /// `stop_all` 的结果（实际处理过的 PID 列表或错误）。
+    pub pids: Result<Vec<u32>, String>,
+    /// 停止流程结束后 Clash 是否仍在运行（以真实进程枚举为准）。
+    pub still_running: bool,
+}
+
+/// 停止 Clash 流程（可注入）：若系统代理开着先关系统代理（复用 #3 实现），再按 PID 结束
+/// `clash-verge.exe`，最后按真实状态回写快照。
+///
+/// 关系统代理失败时仍继续停 Clash（并记 ERROR），避免 Clash 停掉后系统代理仍指向 7897。
+fn stop_clash_with<IE, AP, SA, IR, RP>(
+    shared: &AppShared,
+    state: &mut WorkerState,
+    is_proxy_enabled: IE,
+    apply_proxy: AP,
+    stop_all: SA,
+    is_running_after: IR,
+    read_system_proxy: RP,
+) -> StopReport
+where
+    IE: FnOnce() -> bool,
+    AP: FnOnce(bool) -> Result<bool, String>,
+    SA: FnOnce() -> Result<Vec<u32>, String>,
+    IR: FnOnce() -> bool,
+    RP: FnOnce() -> bool,
+{
+    let mut proxy_turned_off = false;
+    let mut proxy_error = None;
+    if is_proxy_enabled() {
+        match apply_proxy(false) {
+            Ok(_) => proxy_turned_off = true,
+            Err(err) => {
+                log::error(&format!("关闭系统代理失败，仍继续结束 Clash Verge: {err}"));
+                proxy_error = Some(err);
+            }
+        }
+    }
+
+    let pids = stop_all();
+    match &pids {
+        Ok(list) if list.is_empty() => log::info("Clash Verge 未在运行，无需结束"),
+        Ok(list) => log::info(&format!(
+            "已结束 Clash Verge（PID {}）",
+            clash_proc::format_pids(list)
+        )),
+        Err(err) => log::error(&format!("结束 Clash Verge 失败: {err}")),
+    }
+
+    let still_running = is_running_after();
+    let system_proxy = read_system_proxy();
+    if still_running {
+        // 强制结束失败等：以真实进程状态为准，不把仍在运行的 Clash 标成未运行；
+        // worker 会据此立即重跑一轮 probe 修正状态行。
+        let stop_error = pids.as_ref().err().cloned();
+        shared.update_snapshot(|s| {
+            s.clash_running = true;
+            s.system_proxy = system_proxy;
+            s.status = match &stop_error {
+                Some(err) => format!("{STATUS_CLASH_STOP_ERROR_PREFIX}{err}"),
+                None => STATUS_OPEN_CONTROLLER.to_string(),
+            };
+        });
+        state.last_clash_running = Some(true);
+    } else {
+        apply_clash_stopped_snapshot(shared, system_proxy);
+        state.last_clash_running = Some(false);
+        reset_round_state(state);
+    }
+
+    StopReport {
+        proxy_turned_off,
+        proxy_error,
+        pids,
+        still_running,
+    }
+}
+
+fn stop_clash(shared: &AppShared, state: &mut WorkerState) -> StopReport {
+    stop_clash_with(
+        shared,
+        state,
+        sysproxy::is_enabled,
+        |target| apply_system_proxy(shared, target),
+        clash_proc::stop_all,
+        clash_proc::is_running,
+        sysproxy::is_enabled,
+    )
+}
+
+/// 把快照写成「Clash 未运行」态（状态优先级最高，自动切换/系统代理由 UI 按 clash_running 置灰）。
+fn apply_clash_stopped_snapshot(shared: &AppShared, system_proxy: bool) {
+    shared.update_snapshot(|s| {
+        s.clash_running = false;
+        s.status = STATUS_CLASH_NOT_RUNNING.to_string();
+        s.port_reachable = false;
+        s.node_name = "--".to_string();
+        s.delay_ms = None;
+        s.switching = false;
+        s.system_proxy = system_proxy;
+    });
+}
+
+/// 清除跨轮日志去重状态（Clash 启停后重新识别基准，避免误报「已恢复/未变化」）。
+fn reset_round_state(state: &mut WorkerState) {
+    state.last_reachable = None;
+    state.last_node = None;
+    state.last_delay_ok = None;
+    state.last_error = None;
+}
+
+/// 拉起 Clash Verge 的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartOutcome {
+    /// 控制端口已可达（worker 随后立刻跑一轮 probe 恢复「监控中」）。
+    Ready,
+    /// 限定时间内控制端口未可达（已按 probe 提示「请在 Clash Verge 打开外部控制…」）。
+    Timeout,
+    /// 启动后在等待期间进程退出（回到「Clash 未运行」）。
+    Exited,
+    /// 启动调用失败（状态行写「Clash 启动失败：…」）。
+    Failed(String),
+    /// 等待期间收到新命令（交回 worker_loop 继续处理，保证 Exit 等及时响应）。
+    Interrupted(Command),
+}
+
+fn start_clash_and_wait<PC>(shared: &AppShared, exe_path: &str, poll_cmd: PC) -> StartOutcome
+where
+    PC: FnMut() -> Option<Command>,
+{
+    start_clash_and_wait_with(
+        shared,
+        exe_path,
+        clash_proc::start,
+        clash_proc::is_running,
+        |cfg| controller_port_open(&cfg.controller_url),
+        thread::sleep,
+        poll_cmd,
+        START_WAIT_TIMEOUT,
+        START_POLL_STEP,
+    )
+}
+
+/// 启动 Clash Verge 并分步等待控制端口可达（可注入闭包，单测不碰真实进程/端口）。
+///
+/// 每次循环都先处理命令（`Exit` 等可及时响应），再检查运行态与控制端口；`sleep` 只睡
+/// 剩余时间与步进的较小值，总等待不超过 `timeout`。端口可达后只写 `clash_running=true` 并
+/// 返回 `Ready`，由调用方立即跑一轮 probe 恢复正常状态。
+#[allow(clippy::too_many_arguments)]
+fn start_clash_and_wait_with<ST, IR, PR, SL, PC>(
+    shared: &AppShared,
+    exe_path: &str,
+    start: ST,
+    is_running: IR,
+    port_ready: PR,
+    mut sleep: SL,
+    mut poll_cmd: PC,
+    timeout: Duration,
+    poll_step: Duration,
+) -> StartOutcome
+where
+    ST: FnOnce(&str) -> Result<(), String>,
+    IR: Fn() -> bool,
+    PR: Fn(&Config) -> bool,
+    SL: FnMut(Duration),
+    PC: FnMut() -> Option<Command>,
+{
     let cfg = shared
         .config
         .lock()
         .map(|cfg| cfg.clone())
         .unwrap_or_default();
+    if let Err(err) = start(exe_path) {
+        log::error(&format!("启动 Clash Verge 失败: {err}"));
+        let running = is_running();
+        let proxy = sysproxy::is_enabled();
+        let message = format!("{STATUS_CLASH_START_ERROR_PREFIX}{err}");
+        shared.update_snapshot(|s| {
+            s.clash_running = running;
+            s.system_proxy = proxy;
+            s.status = message;
+        });
+        return StartOutcome::Failed(err);
+    }
+
+    log::info(&format!(
+        "正在启动 Clash Verge（{exe_path}），等待控制端口（最长 {}）",
+        describe_wait_timeout(timeout)
+    ));
+    shared.update_snapshot(|s| s.status = STATUS_CLASH_STARTING.to_string());
+
+    let deadline = Instant::now() + timeout;
+    let mut seen_running = false;
+    loop {
+        if let Some(cmd) = poll_cmd() {
+            return StartOutcome::Interrupted(cmd);
+        }
+        if is_running() {
+            if !seen_running {
+                seen_running = true;
+                // 进程已出现：尽早让 UI 的 Clash 开关显示为开（等待控制端口期间也可点击关闭）
+                shared.update_snapshot(|s| s.clash_running = true);
+            }
+            if port_ready(&cfg) {
+                log::info(&format!(
+                    "Clash Verge 控制端口已就绪（{}）",
+                    cfg.controller_url
+                ));
+                shared.update_snapshot(|s| s.clash_running = true);
+                return StartOutcome::Ready;
+            }
+        } else if seen_running {
+            log::warn("Clash Verge 启动后在等待控制端口期间退出");
+            apply_clash_stopped_snapshot(shared, sysproxy::is_enabled());
+            return StartOutcome::Exited;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait = deadline.saturating_duration_since(now).min(poll_step);
+        sleep(wait);
+    }
+
+    log::warn(&format!(
+        "等待 Clash Verge 控制端口超时（{}）",
+        describe_wait_timeout(timeout)
+    ));
+    let running = is_running();
+    let proxy = sysproxy::is_enabled();
+    shared.update_snapshot(|s| {
+        s.clash_running = running;
+        s.port_reachable = false;
+        s.node_name = "--".to_string();
+        s.delay_ms = None;
+        s.switching = false;
+        s.system_proxy = proxy;
+        s.status = STATUS_OPEN_CONTROLLER.to_string();
+    });
+    StartOutcome::Timeout
+}
+
+fn describe_wait_timeout(timeout: Duration) -> String {
+    if timeout.as_secs() >= 1 {
+        format!("{} 秒", timeout.as_secs())
+    } else {
+        format!("{} 毫秒", timeout.as_millis())
+    }
+}
+
+/// 从 `controller_url` 解析 `(host, port)`（与 mihomo 客户端的 `http://` 口径一致）。
+fn controller_host_port(base_url: &str) -> Option<(String, u16)> {
+    let rest = base_url.trim().strip_prefix("http://")?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    if let Some(after) = authority.strip_prefix('[') {
+        let end = after.find(']')?;
+        let host = &after[..end];
+        let tail = &after[end + 1..];
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None if tail.is_empty() => 80,
+            _ => return None,
+        };
+        Some((host.to_string(), port))
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        Some((host.to_string(), port.parse().ok()?))
+    } else if !authority.is_empty() {
+        Some((authority.to_string(), 80))
+    } else {
+        None
+    }
+}
+
+/// 控制端口 TCP 是否可连（启动后等待阶段用短超时探测，避免被拒绝连接拖住数秒）。
+fn controller_port_open(base_url: &str) -> bool {
+    let Some((host, port)) = controller_host_port(base_url) else {
+        return false;
+    };
+    let addrs: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
+        Ok(iter) => iter.collect(),
+        Err(_) => return false,
+    };
+    addrs
+        .iter()
+        .any(|addr| TcpStream::connect_timeout(addr, PORT_CHECK_TIMEOUT).is_ok())
+}
+
+fn log_clash_running_state(state: &mut WorkerState, clash_running: bool) {
+    if state.last_clash_running != Some(clash_running) {
+        let text = if clash_running { "运行中" } else { "未运行" };
+        if state.last_clash_running.is_some() {
+            log::info(&format!("Clash Verge 状态变更: {text}"));
+        } else {
+            log::info(&format!("Clash Verge 当前状态: {text}"));
+        }
+        state.last_clash_running = Some(clash_running);
+    }
+}
+
+fn log_system_proxy_state(state: &mut WorkerState, system_proxy: bool) {
+    if state.last_system_proxy != Some(system_proxy) {
+        let text = if system_proxy { "开" } else { "关" };
+        if state.last_system_proxy.is_some() {
+            log::info(&format!("系统代理状态变更: {text}"));
+        } else {
+            log::info(&format!("系统代理当前状态: {text}"));
+        }
+        state.last_system_proxy = Some(system_proxy);
+    }
+}
+
+/// 执行一轮：先判 Clash Verge 是否运行（未运行直接短路）→ 探活 → 读当前节点 → 如为具体节点
+/// 则测延迟 → 读系统代理真实状态 → 写快照 + 日志。
+///
+/// 保留为公开入口供 #5 自动切换逻辑直接调用（正式路径用真实进程枚举；单测走 `run_round_with`）。
+#[allow(dead_code)]
+pub fn run_round(shared: &AppShared, state: &mut WorkerState) -> RoundOutcome {
+    run_round_with(shared, state, clash_proc::is_running)
+}
+
+/// `run_round` 的可注入实现（单测不依赖本机 Clash 是否在运行）。
+fn run_round_with<F>(shared: &AppShared, state: &mut WorkerState, is_clash_running: F) -> RoundOutcome
+where
+    F: Fn() -> bool,
+{
+    let cfg = shared
+        .config
+        .lock()
+        .map(|cfg| cfg.clone())
+        .unwrap_or_default();
+    let clash_running = is_clash_running();
+    log_clash_running_state(state, clash_running);
+
+    if !clash_running {
+        // 状态优先级：Clash 未运行 > 外部控制端口不可用。直接短路，不连 9097；
+        // 但仍以注册表真实值刷新 system_proxy。
+        let system_proxy = sysproxy::is_enabled();
+        log_system_proxy_state(state, system_proxy);
+        reset_round_state(state);
+        shared.update_snapshot(|s| {
+            s.clash_running = false;
+            s.node_name = "--".to_string();
+            s.delay_ms = None;
+            s.port_reachable = false;
+            s.switching = false;
+            s.system_proxy = system_proxy;
+            s.status = STATUS_CLASH_NOT_RUNNING.to_string();
+        });
+        return RoundOutcome {
+            reachable: false,
+            node_name: "--".to_string(),
+            delay_ms: None,
+            error: None,
+        };
+    }
+
     let timeout_ms = cfg.timeout_ms.max(1);
     let client = MihomoClient::new(
         &cfg.controller_url,
@@ -196,15 +626,7 @@ pub fn run_round(shared: &AppShared, state: &mut WorkerState) -> RoundOutcome {
     // 每轮都以注册表真实值为准：外部（系统设置 / Clash Verge）改了系统代理，下一轮即可反映。
     // 放在探测之后读取，避免探测阻塞期间（连接被拒绝约 2s / 超时）值已变化却写入旧值。
     let system_proxy = sysproxy::is_enabled();
-    if state.last_system_proxy != Some(system_proxy) {
-        let text = if system_proxy { "开" } else { "关" };
-        if state.last_system_proxy.is_some() {
-            log::info(&format!("系统代理状态变更: {text}"));
-        } else {
-            log::info(&format!("系统代理当前状态: {text}"));
-        }
-        state.last_system_proxy = Some(system_proxy);
-    }
+    log_system_proxy_state(state, system_proxy);
 
     match probe_result {
         Ok(probe) => {
@@ -248,6 +670,7 @@ pub fn run_round(shared: &AppShared, state: &mut WorkerState) -> RoundOutcome {
 
             let node_for_snap = node_name.clone();
             shared.update_snapshot(|s| {
+                s.clash_running = true;
                 s.node_name = node_for_snap;
                 s.delay_ms = delay_ms;
                 s.port_reachable = reachable;
@@ -278,6 +701,7 @@ pub fn run_round(shared: &AppShared, state: &mut WorkerState) -> RoundOutcome {
             state.last_delay_ok = None;
 
             shared.update_snapshot(|s| {
+                s.clash_running = true;
                 s.node_name = "--".to_string();
                 s.delay_ms = None;
                 s.port_reachable = false;
@@ -350,7 +774,9 @@ mod tests {
     use crate::config::Config;
     use crate::mihomo::test_support::{MockReply, MockServer};
     use serde_json::json;
+    use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -361,6 +787,11 @@ mod tests {
         cfg.timeout_ms = timeout_ms;
         cfg.interval_seconds = 30;
         AppShared::new(cfg, PathBuf::from("unused.json"))
+    }
+
+    /// 测试默认按「Clash 在运行」跑一轮（不依赖本机真实 Clash 进程状态）。
+    fn run_round_running(shared: &AppShared, state: &mut WorkerState) -> RoundOutcome {
+        run_round_with(shared, state, || true)
     }
 
     fn proxies_json(now: &str, node_kind: Option<&str>) -> serde_json::Value {
@@ -421,8 +852,9 @@ mod tests {
         );
         let shared = shared_with(&server.base_url(), 1000);
         let real_system_proxy = sysproxy::is_enabled();
-        // auto_switch / clash_running 不归本 ticket 管，设成特定值确认 worker 不会动它们；
-        // system_proxy 设成与真实注册表值相反，验证 run_round 会用真实值覆盖（只读注册表）。
+        // auto_switch 不归 worker 管，设成特定值确认不被改动；
+        // system_proxy 设成与真实注册表值相反，验证 run_round 会用真实值覆盖（只读注册表）；
+        // clash_running 设成相反值，验证 run_round 按注入的运行态覆写为 true。
         shared.update_snapshot(|s| {
             s.auto_switch = false;
             s.system_proxy = !real_system_proxy;
@@ -430,7 +862,7 @@ mod tests {
         });
 
         let mut state = WorkerState::default();
-        let outcome = run_round(&shared, &mut state);
+        let outcome = run_round_running(&shared, &mut state);
         assert!(outcome.reachable);
         assert_eq!(outcome.node_name, "🇭🇰 香港 01 | 倍率 2.0");
         assert_eq!(outcome.delay_ms, Some(72));
@@ -441,10 +873,10 @@ mod tests {
         assert_eq!(snap.delay_ms, Some(72));
         assert!(snap.port_reachable);
         assert_eq!(snap.status, STATUS_MONITORING);
-        // 不动其他 ticket 的字段；system_proxy 以注册表真实值为准
+        // auto_switch 不动；system_proxy 以注册表真实值为准；clash_running 反映真实运行态
         assert!(!snap.auto_switch);
         assert_eq!(snap.system_proxy, real_system_proxy);
-        assert!(!snap.clash_running);
+        assert!(snap.clash_running);
 
         let targets: Vec<String> = server.requests().into_iter().map(|r| r.target).collect();
         assert_eq!(targets.len(), 3);
@@ -458,7 +890,7 @@ mod tests {
         let server = routing_server("自动选择", None, MockReply::json(200, r#"{"delay": 1}"#));
         let shared = shared_with(&server.base_url(), 1000);
         let mut state = WorkerState::default();
-        let outcome = run_round(&shared, &mut state);
+        let outcome = run_round_running(&shared, &mut state);
         assert!(outcome.reachable);
         assert_eq!(outcome.node_name, "自动选择");
         assert_eq!(outcome.delay_ms, None);
@@ -477,7 +909,7 @@ mod tests {
         let server = routing_server("DIRECT", Some("Direct"), MockReply::json(200, r#"{"delay": 1}"#));
         let shared = shared_with(&server.base_url(), 1000);
         let mut state = WorkerState::default();
-        let outcome = run_round(&shared, &mut state);
+        let outcome = run_round_running(&shared, &mut state);
         assert!(outcome.reachable);
         assert_eq!(outcome.node_name, "DIRECT");
         assert_eq!(outcome.delay_ms, None);
@@ -497,7 +929,7 @@ mod tests {
         );
         let shared = shared_with(&server.base_url(), 1000);
         let mut state = WorkerState::default();
-        let outcome = run_round(&shared, &mut state);
+        let outcome = run_round_running(&shared, &mut state);
         assert!(outcome.reachable);
         assert_eq!(outcome.node_name, "🇭🇰 香港 01");
         assert_eq!(outcome.delay_ms, None);
@@ -515,7 +947,7 @@ mod tests {
         let server = MockServer::start(|_req| MockReply::status(401));
         let shared = shared_with(&server.base_url(), 1000);
         let mut state = WorkerState::default();
-        let outcome = run_round(&shared, &mut state);
+        let outcome = run_round_running(&shared, &mut state);
         assert!(!outcome.reachable);
         assert!(outcome.error.is_some());
 
@@ -537,13 +969,15 @@ mod tests {
         drop(listener);
         let shared = shared_with(&format!("http://{addr}"), 500);
         let mut state = WorkerState::default();
-        let outcome = run_round(&shared, &mut state);
+        let outcome = run_round_running(&shared, &mut state);
         assert!(!outcome.reachable);
         let snap = shared.snapshot();
         assert_eq!(snap.status, STATUS_OPEN_CONTROLLER);
         assert!(!snap.port_reachable);
         assert_eq!(snap.node_name, "--");
         assert_eq!(snap.delay_ms, None);
+        // Clash 在运行时外部控制不可用只提示外部控制，不落到「Clash 未运行」
+        assert!(snap.clash_running);
     }
 
     #[test]
@@ -567,12 +1001,12 @@ mod tests {
         let shared = shared_with(&server.base_url(), 1000);
         let mut state = WorkerState::default();
 
-        let first = run_round(&shared, &mut state);
+        let first = run_round_running(&shared, &mut state);
         assert!(!first.reachable);
         assert_eq!(shared.snapshot().status, STATUS_OPEN_CONTROLLER);
 
         failing.store(false, Ordering::Relaxed);
-        let second = run_round(&shared, &mut state);
+        let second = run_round_running(&shared, &mut state);
         assert!(second.reachable);
         assert_eq!(second.node_name, "🇸🇬 新加坡 01");
         assert_eq!(second.delay_ms, Some(33));
@@ -585,7 +1019,7 @@ mod tests {
 
     #[test]
     fn round_overwrites_ui_clash_placeholder_status() {
-        // 模拟 T1 UI 点击 Clash 占位：把 status 改成「监控中」或「Clash 未运行」，clash_running 翻转
+        // 模拟旧占位：快照里 status 写成「监控中」等；worker 以真实探测结果覆盖 status
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
@@ -595,9 +1029,9 @@ mod tests {
             s.status = "监控中".to_string();
         });
         let mut state = WorkerState::default();
-        run_round(&shared, &mut state);
+        run_round_running(&shared, &mut state);
         let snap = shared.snapshot();
-        // 控制端口实际不可达：worker 以真实结果覆盖 UI 占位 status，但不动 clash_running
+        // 控制端口实际不可达：worker 以真实结果覆盖 status，并写回 clash_running=true
         assert_eq!(snap.status, STATUS_OPEN_CONTROLLER);
         assert!(snap.clash_running);
     }
@@ -684,7 +1118,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let shared = shared_with(&format!("http://{addr}"), 500);
-        let handle = spawn(shared.clone());
+        let handle = spawn_with(shared.clone(), || true);
         thread::sleep(Duration::from_millis(80));
         assert!(shared.send_command(Command::Exit));
 
@@ -705,7 +1139,7 @@ mod tests {
             MockReply::json(200, r#"{"delay": 55}"#),
         );
         let shared = shared_with(&server.base_url(), 1000);
-        let handle = spawn(shared.clone());
+        let handle = spawn_with(shared.clone(), || true);
 
         // 首轮立即执行
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -725,5 +1159,383 @@ mod tests {
 
         shared.send_command(Command::Exit);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn round_not_running_short_circuits_and_skips_probe() {
+        // 即使控制端口是活的，只要 Clash 未运行就短路：不发起任何 HTTP 探测
+        let server = MockServer::start(|_req| MockReply::json(200, r#"{"delay": 1}"#));
+        let shared = shared_with(&server.base_url(), 1000);
+        let real_system_proxy = sysproxy::is_enabled();
+        shared.update_snapshot(|s| {
+            s.clash_running = true;
+            s.node_name = "旧节点".to_string();
+            s.delay_ms = Some(88);
+            s.port_reachable = true;
+            s.status = STATUS_MONITORING.to_string();
+            s.switching = true;
+            s.system_proxy = !real_system_proxy;
+        });
+
+        let mut state = WorkerState::default();
+        let outcome = run_round_with(&shared, &mut state, || false);
+        assert!(!outcome.reachable);
+        assert_eq!(outcome.node_name, "--");
+        assert_eq!(outcome.delay_ms, None);
+        assert!(outcome.error.is_none());
+
+        let snap = shared.snapshot();
+        assert!(!snap.clash_running);
+        assert_eq!(snap.status, STATUS_CLASH_NOT_RUNNING);
+        assert_eq!(snap.status, "Clash 未运行");
+        assert!(!snap.port_reachable);
+        assert_eq!(snap.node_name, "--");
+        assert_eq!(snap.delay_ms, None);
+        assert!(!snap.switching);
+        // 未运行态仍刷新系统代理真实值
+        assert_eq!(snap.system_proxy, real_system_proxy);
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn start_clash_failure_sets_error_status() {
+        let shared = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        let outcome = start_clash_and_wait_with(
+            &shared,
+            r"D:\nope\clash-verge.exe",
+            |_path| Err("找不到 Clash Verge 可执行文件".to_string()),
+            || false,
+            |_cfg| false,
+            |_| {},
+            || None,
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        );
+        assert_eq!(
+            outcome,
+            StartOutcome::Failed("找不到 Clash Verge 可执行文件".to_string())
+        );
+        let snap = shared.snapshot();
+        assert!(!snap.clash_running);
+        assert_eq!(snap.status, "Clash 启动失败：找不到 Clash Verge 可执行文件");
+        assert!(snap.status.starts_with(STATUS_CLASH_START_ERROR_PREFIX));
+    }
+
+    #[test]
+    fn start_clash_waits_for_running_and_port_then_probe_recovers_monitoring() {
+        let server = routing_server(
+            "🇸🇬 新加坡 01",
+            Some("Trojan"),
+            MockReply::json(200, r#"{"delay": 41}"#),
+        );
+        let mut cfg = Config::default();
+        cfg.controller_url = server.base_url();
+        let shared = AppShared::new(cfg, PathBuf::from("unused.json"));
+
+        let started_path = Rc::new(RefCell::new(String::new()));
+        let started_path_c = started_path.clone();
+        let ready_checks = Rc::new(RefCell::new(0u32));
+        let ready_checks_c = ready_checks.clone();
+        let outcome = start_clash_and_wait_with(
+            &shared,
+            r"D:\clash-verge\Clash Verge\clash-verge.exe",
+            move |path| {
+                *started_path_c.borrow_mut() = path.to_string();
+                Ok(())
+            },
+            || true,
+            move |_cfg| {
+                let mut count = ready_checks_c.borrow_mut();
+                *count += 1;
+                *count >= 3
+            },
+            |_| {},
+            || None,
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+        );
+        assert_eq!(outcome, StartOutcome::Ready);
+        assert_eq!(
+            *started_path.borrow(),
+            r"D:\clash-verge\Clash Verge\clash-verge.exe"
+        );
+        assert!(*ready_checks.borrow() >= 3);
+        let snap = shared.snapshot();
+        assert!(snap.clash_running);
+        assert_eq!(snap.status, STATUS_CLASH_STARTING);
+
+        // Ready 后 worker 立即跑一轮 probe：恢复到「监控中」
+        let mut state = WorkerState::default();
+        let round = run_round_running(&shared, &mut state);
+        assert!(round.reachable);
+        let snap = shared.snapshot();
+        assert!(snap.clash_running);
+        assert!(snap.port_reachable);
+        assert_eq!(snap.status, STATUS_MONITORING);
+        assert_eq!(snap.node_name, "🇸🇬 新加坡 01");
+        assert_eq!(snap.delay_ms, Some(41));
+    }
+
+    #[test]
+    fn start_clash_wait_timeout_sets_open_controller_hint() {
+        let shared = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        let outcome = start_clash_and_wait_with(
+            &shared,
+            "clash-verge.exe",
+            |_path| Ok(()),
+            || true,
+            |_cfg| false,
+            |_| {},
+            || None,
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+        );
+        assert_eq!(outcome, StartOutcome::Timeout);
+        let snap = shared.snapshot();
+        assert!(snap.clash_running);
+        assert_eq!(snap.status, STATUS_OPEN_CONTROLLER);
+        assert!(!snap.port_reachable);
+        assert_eq!(snap.node_name, "--");
+        assert_eq!(snap.delay_ms, None);
+    }
+
+    #[test]
+    fn start_clash_exits_during_wait_returns_to_not_running() {
+        let shared = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        let calls = Rc::new(RefCell::new(0u32));
+        let calls_c = calls.clone();
+        let outcome = start_clash_and_wait_with(
+            &shared,
+            "clash-verge.exe",
+            |_path| Ok(()),
+            move || {
+                let mut count = calls_c.borrow_mut();
+                *count += 1;
+                *count == 1
+            },
+            |_cfg| false,
+            |_| {},
+            || None,
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+        );
+        assert_eq!(outcome, StartOutcome::Exited);
+        let snap = shared.snapshot();
+        assert!(!snap.clash_running);
+        assert_eq!(snap.status, STATUS_CLASH_NOT_RUNNING);
+        assert!(!snap.port_reachable);
+        assert_eq!(snap.node_name, "--");
+        assert_eq!(snap.delay_ms, None);
+    }
+
+    #[test]
+    fn start_clash_wait_interrupted_by_command() {
+        let shared = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        let start_called = Rc::new(Cell::new(false));
+        let start_called_c = start_called.clone();
+        let outcome = start_clash_and_wait_with(
+            &shared,
+            "clash-verge.exe",
+            move |_path| {
+                start_called_c.set(true);
+                Ok(())
+            },
+            || false,
+            |_cfg| false,
+            |_| {},
+            || Some(Command::Exit),
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+        );
+        assert_eq!(outcome, StartOutcome::Interrupted(Command::Exit));
+        assert!(start_called.get());
+        assert_eq!(shared.snapshot().status, STATUS_CLASH_STARTING);
+    }
+
+    #[test]
+    fn stop_flow_turns_proxy_off_before_stopping_clash_and_sets_not_running_state() {
+        let shared = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        shared.update_snapshot(|s| {
+            s.clash_running = true;
+            s.node_name = "🇭🇰 香港 01".to_string();
+            s.delay_ms = Some(80);
+            s.port_reachable = true;
+            s.status = STATUS_MONITORING.to_string();
+            s.system_proxy = true;
+            s.switching = true;
+        });
+        let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let e1 = events.clone();
+        let e2 = events.clone();
+        let e3 = events.clone();
+        let e4 = events.clone();
+        let e5 = events.clone();
+        let mut state = WorkerState::default();
+        let report = stop_clash_with(
+            &shared,
+            &mut state,
+            || {
+                e1.borrow_mut().push("check_proxy");
+                true
+            },
+            |target| {
+                e2.borrow_mut().push("apply_proxy");
+                assert!(!target, "关 Clash 前应关闭系统代理");
+                Ok(false)
+            },
+            || {
+                e3.borrow_mut().push("stop_all");
+                Ok(vec![4321])
+            },
+            || {
+                e4.borrow_mut().push("is_running_after");
+                false
+            },
+            || {
+                e5.borrow_mut().push("read_proxy");
+                false
+            },
+        );
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "check_proxy",
+                "apply_proxy",
+                "stop_all",
+                "is_running_after",
+                "read_proxy"
+            ]
+        );
+        assert!(report.proxy_turned_off);
+        assert_eq!(report.proxy_error, None);
+        assert_eq!(report.pids, Ok(vec![4321]));
+        assert!(!report.still_running);
+
+        let snap = shared.snapshot();
+        assert!(!snap.clash_running);
+        assert_eq!(snap.status, STATUS_CLASH_NOT_RUNNING);
+        assert!(!snap.port_reachable);
+        assert_eq!(snap.node_name, "--");
+        assert_eq!(snap.delay_ms, None);
+        assert!(!snap.switching);
+        assert!(!snap.system_proxy);
+    }
+
+    #[test]
+    fn stop_flow_skips_proxy_when_off_and_continues_when_proxy_close_fails() {
+        // 代理本来就关：不调用 apply_proxy，直接停 Clash
+        let shared = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let e1 = events.clone();
+        let e2 = events.clone();
+        let e3 = events.clone();
+        let e4 = events.clone();
+        let mut state = WorkerState::default();
+        let report = stop_clash_with(
+            &shared,
+            &mut state,
+            || {
+                e1.borrow_mut().push("check_proxy");
+                false
+            },
+            |_target| {
+                e2.borrow_mut().push("apply_proxy");
+                Ok(false)
+            },
+            || {
+                e3.borrow_mut().push("stop_all");
+                Ok(vec![77])
+            },
+            || {
+                e4.borrow_mut().push("is_running_after");
+                false
+            },
+            || false,
+        );
+        assert_eq!(
+            *events.borrow(),
+            vec!["check_proxy", "stop_all", "is_running_after"]
+        );
+        assert!(!report.proxy_turned_off);
+        assert_eq!(report.proxy_error, None);
+        assert_eq!(report.pids, Ok(vec![77]));
+
+        // 代理开着但关代理失败：仍继续停 Clash，错误记录在 report 中，状态行仍为「Clash 未运行」
+        let shared2 = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        let stop_called = Rc::new(Cell::new(false));
+        let stop_called_c = stop_called.clone();
+        let mut state2 = WorkerState::default();
+        let report2 = stop_clash_with(
+            &shared2,
+            &mut state2,
+            || true,
+            |_target| Err("系统代理设置失败：模拟拒绝访问".to_string()),
+            move || {
+                stop_called_c.set(true);
+                Ok(vec![88])
+            },
+            || false,
+            || true,
+        );
+        assert!(stop_called.get());
+        assert!(!report2.proxy_turned_off);
+        assert_eq!(
+            report2.proxy_error.as_deref(),
+            Some("系统代理设置失败：模拟拒绝访问")
+        );
+        assert_eq!(report2.pids, Ok(vec![88]));
+        let snap = shared2.snapshot();
+        assert!(!snap.clash_running);
+        // 状态优先级：Clash 未运行 > 系统代理设置失败提示
+        assert_eq!(snap.status, STATUS_CLASH_NOT_RUNNING);
+        // 系统代理真实值仍按注册表读取（此处注入为 true，说明关代理失败后仍亮着）
+        assert!(snap.system_proxy);
+    }
+
+    #[test]
+    fn stop_failure_keeps_clash_running_and_sets_error_status() {
+        let shared = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        shared.update_snapshot(|s| s.clash_running = true);
+        let mut state = WorkerState::default();
+        let report = stop_clash_with(
+            &shared,
+            &mut state,
+            || false,
+            |_target| Ok(false),
+            || Err("强制结束 clash-verge.exe 失败: 拒绝访问".to_string()),
+            || true,
+            || false,
+        );
+        assert!(report.still_running);
+        assert!(report.pids.is_err());
+        let snap = shared.snapshot();
+        assert!(snap.clash_running);
+        assert_eq!(
+            snap.status,
+            "结束 Clash 失败：强制结束 clash-verge.exe 失败: 拒绝访问"
+        );
+        assert!(!snap.system_proxy);
+    }
+
+    #[test]
+    fn controller_host_port_parses_common_forms() {
+        assert_eq!(
+            controller_host_port("http://127.0.0.1:9097"),
+            Some(("127.0.0.1".to_string(), 9097))
+        );
+        assert_eq!(
+            controller_host_port("http://127.0.0.1:9097/"),
+            Some(("127.0.0.1".to_string(), 9097))
+        );
+        assert_eq!(
+            controller_host_port(" http://localhost "),
+            Some(("localhost".to_string(), 80))
+        );
+        assert_eq!(
+            controller_host_port("http://[::1]:9097"),
+            Some(("::1".to_string(), 9097))
+        );
+        assert_eq!(controller_host_port("https://127.0.0.1:9097"), None);
+        assert_eq!(controller_host_port("http://"), None);
     }
 }

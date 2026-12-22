@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
+mod clash_proc;
 mod config;
 mod log;
 mod mihomo;
@@ -70,6 +71,17 @@ fn main() {
     }
 
     let shared = AppShared::new(outcome.config, path);
+
+    // 初始快照如实反映 Clash Verge 是否在运行（只读进程枚举，不拉起 Clash）；
+    // 工作线程随后每轮继续刷新。
+    let clash_running = clash_proc::is_running();
+    if !clash_running {
+        shared.update_snapshot(|s| {
+            s.clash_running = false;
+            s.port_reachable = false;
+            s.status = worker::STATUS_CLASH_NOT_RUNNING.to_string();
+        });
+    }
 
     // 后台工作线程：周期探测 mihomo 控制端口并更新 Snapshot（退出时通知并 join）
     let worker = worker::spawn(shared.clone());

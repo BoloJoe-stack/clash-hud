@@ -753,16 +753,9 @@ unsafe fn handle_click(ctx: &mut WindowCtx, hwnd: HWND, hit: Hit) {
         }
         Hit::ClashSwitch => {
             let snap = ctx.shared.snapshot();
-            let new_value = !snap.clash_running;
-            ctx.shared.update_snapshot(|s| {
-                s.clash_running = new_value;
-                s.status = if new_value {
-                    "监控中".to_string()
-                } else {
-                    "Clash 未运行".to_string()
-                };
-            });
-            ctx.shared.send_command(Command::ToggleClash(new_value));
+            // 不做乐观翻转：只通知工作线程按真实运行态启停，真实结果由 worker 回写快照
+            // （启动可能等待控制端口，期间状态行由 worker 写入「正在启动…」/「监控中」等）。
+            ctx.shared.send_command(Command::ToggleClash(!snap.clash_running));
         }
     }
 }
