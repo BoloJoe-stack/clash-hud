@@ -189,18 +189,47 @@ fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
 }
 
-/// 三角形（逆时针顶点）近似有符号距离：内部为负。
-fn sd_triangle_ccw(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
-    let mut worst = f32::NEG_INFINITY;
-    for (p0, p1) in [(a, b), (b, c), (c, a)] {
-        let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
-        let len = (dx * dx + dy * dy).sqrt();
-        // 逆时针多边形：内部在每条边左侧，左法线 = (-dy, dx)/len
-        let (nx, ny) = (-dy / len, dx / len);
-        let dot = (px - p0.0) * nx + (py - p0.1) * ny;
-        worst = worst.max(-dot);
+/// 闪电多边形顶点（32×32 画布坐标）。
+const BOLT: [(f32, f32); 6] = [
+    (19.0, 2.5),
+    (6.5, 17.5),
+    (14.5, 17.5),
+    (11.0, 29.5),
+    (25.5, 12.5),
+    (17.5, 12.5),
+];
+
+/// 奇偶射线法判断点是否在多边形内。
+fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let (x1, y1) = poly[i];
+        let (x2, y2) = poly[(i + 1) % n];
+        if (y1 > py) != (y2 > py) {
+            let xin = x1 + (py - y1) * (x2 - x1) / (y2 - y1);
+            if px < xin {
+                inside = !inside;
+            }
+        }
     }
-    worst
+    inside
+}
+
+/// 多边形近似有符号距离：内部为负。
+fn sd_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> f32 {
+    let n = poly.len();
+    let mut d = f32::INFINITY;
+    for i in 0..n {
+        let (ax, ay) = poly[i];
+        let (bx, by) = poly[(i + 1) % n];
+        d = d.min(seg_dist(px, py, ax, ay, bx, by));
+    }
+    if point_in_polygon(px, py, poly) {
+        -d
+    } else {
+        d
+    }
 }
 
 /// 在基础色上叠加白色符号（`sym` 为符号覆盖率，`shape` 为形状覆盖率），返回直通 RGBA。
@@ -213,43 +242,34 @@ fn compose(base: [f32; 3], shape: f32, sym: f32) -> (f32, f32, f32, f32) {
 }
 
 /// 三态图标单像素着色（直通 RGBA；坐标为像素中心），与 GDI 解耦便于单测。
+/// 三态都是闪电：Ok=绿色实心闪电，Warn=橙色闪电 + 白色感叹号，Off=灰色空心闪电。
 pub fn state_pixel(state: TrayState, x: f32, y: f32) -> (f32, f32, f32, f32) {
+    let d = sd_polygon(x, y, &BOLT);
     match state {
         TrayState::Ok => {
             let base = rgb_f(COLOR_OK);
-            let dist = ((x - 15.5).powi(2) + (y - 15.5).powi(2)).sqrt();
-            let shape = coverage(dist - 12.5);
-            let d1 = seg_dist(x, y, 8.5, 16.0, 13.8, 21.3) - 1.45;
-            let d2 = seg_dist(x, y, 13.8, 21.3, 23.0, 10.0) - 1.45;
-            let sym = coverage(d1.min(d2));
-            compose(base, shape, sym)
+            let shape = coverage(d);
+            compose(base, shape, 0.0)
         }
         TrayState::Warn => {
             let base = rgb_f(COLOR_WARN);
-            let shape = coverage(sd_triangle_ccw(
-                x,
-                y,
-                (16.0, 5.0),
-                (28.0, 25.0),
-                (4.0, 25.0),
-            ));
+            let shape = coverage(d);
             // 感叹号：竖条 + 圆点
-            let bar = seg_dist(x, y, 16.0, 11.0, 16.0, 18.2) - 1.35;
-            let dot = ((x - 16.0).powi(2) + (y - 21.8).powi(2)).sqrt() - 1.5;
+            let bar = seg_dist(x, y, 17.0, 10.5, 17.0, 15.5) - 1.25;
+            let dot = ((x - 17.0).powi(2) + (y - 19.5).powi(2)).sqrt() - 1.35;
             let sym = coverage(bar.min(dot));
             compose(base, shape, sym)
         }
         TrayState::Off => {
             let base = rgb_f(COLOR_OFF);
-            let dist = ((x - 15.5).powi(2) + (y - 15.5).powi(2)).sqrt();
-            // 圆环：外半径 12.0，内半径 5.0
-            let shape = coverage((dist - 8.5).abs() - 3.5);
+            // 空心闪电：沿轮廓的描边（|d| < 1.4）
+            let shape = coverage(d.abs() - 1.4);
             compose(base, shape, 0.0)
         }
     }
 }
 
-/// 生成三态图标：Ok=绿色圆 + 对勾，Warn=橙色三角 + 感叹号，Off=灰色圆环。
+/// 生成三态图标：Ok=绿色实心闪电，Warn=橙色闪电 + 白色感叹号，Off=灰色空心闪电。
 pub fn create_state_icon(state: TrayState) -> Option<HICON> {
     create_icon_from_pixels(move |x, y| state_pixel(state, x, y))
 }
@@ -453,27 +473,28 @@ mod tests {
 
     #[test]
     fn state_icons_are_visually_distinct_shapes_and_colors() {
-        // Ok：矩形外区域纯绿（对勾外），中心附近存在实心圆
+        // Ok：闪电内部纯绿，外形外（含包围盒内但闪电外的位置）透明
         let (r, g, b, a) = state_pixel(TrayState::Ok, 12.5, 12.5);
         assert!(a > 0.99);
         assert!(g > r + 0.3 && g > b + 0.3, "Ok 应为绿色系: {r},{g},{b}");
-        // 圆外透明
         assert_eq!(state_pixel(TrayState::Ok, 0.5, 0.5).3, 0.0);
+        assert_eq!(state_pixel(TrayState::Ok, 10.0, 20.0).3, 0.0);
 
-        // Warn：三角形内非符号处纯橙；符号处接近白色；三角外透明
-        let (r, g, b, a) = state_pixel(TrayState::Warn, 16.5, 8.5);
+        // Warn：闪电内部非符号处纯橙；感叹号处接近白色；闪电外透明
+        let (r, g, b, a) = state_pixel(TrayState::Warn, 12.5, 12.5);
         assert!(a > 0.99);
         assert!(r > g + 0.3 && g > b + 0.3, "Warn 应为橙色系: {r},{g},{b}");
-        let (r, g, b, _) = state_pixel(TrayState::Warn, 16.0, 14.5);
+        let (r, g, b, _) = state_pixel(TrayState::Warn, 17.0, 13.0);
         assert!(r > 0.9 && g > 0.9 && b > 0.9, "感叹号应为白色: {r},{g},{b}");
         assert_eq!(state_pixel(TrayState::Warn, 0.5, 0.5).3, 0.0);
 
-        // Off：圆环（中心透明、环上灰色）；与 Ok 的实心圆 / Warn 的三角形状不同
+        // Off：空心闪电（内部透明、轮廓上灰色）；与 Ok/Warn 的实心闪电形状不同
         let center = state_pixel(TrayState::Off, 16.0, 16.0);
-        assert_eq!(center.3, 0.0, "Off 圆环中心应为空心");
-        let (r, g, b, a) = state_pixel(TrayState::Off, 16.0, 5.0);
+        assert_eq!(center.3, 0.0, "Off 空心闪电内部应为空");
+        let (r, g, b, a) = state_pixel(TrayState::Off, 14.5, 17.0);
         assert!(a > 0.99);
         assert!((r - g).abs() < 0.15 && (g - b).abs() < 0.15, "Off 应为灰色系: {r},{g},{b}");
+        assert_eq!(state_pixel(TrayState::Off, 0.5, 0.5).3, 0.0);
     }
 
     #[test]
