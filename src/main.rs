@@ -8,6 +8,7 @@ mod app;
 mod config;
 mod log;
 mod mihomo;
+mod sysproxy;
 mod tray;
 mod window;
 mod worker;

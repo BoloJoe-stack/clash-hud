@@ -1,13 +1,14 @@
-//! 后台工作线程：周期探活 mihomo 控制端口、读取「节点选择」当前节点、测延迟并更新快照。
+//! 后台工作线程：周期探活 mihomo 控制端口、读取「节点选择」当前节点、测延迟并更新快照；
+//! 同时每轮读取 Windows 系统代理注册表真实状态，并执行「系统代理」开关命令（#3）。
 //!
-//! T2 只负责「显示当前节点 + 延迟 + 控制端口状态」；自动切换判定（#5）、系统代理（#3）、
-//! Clash 启停（#4）后续接入。每轮只写本 ticket 拥有的字段（`node_name` / `delay_ms` /
-//! `port_reachable` / `status` / `switching`），不改 `auto_switch` / `system_proxy` / `clash_running`。
+//! 每轮只写本 ticket 拥有的字段（`node_name` / `delay_ms` / `port_reachable` / `status` /
+//! `switching` / `system_proxy`），不改 `auto_switch` / `clash_running`（分别由 #5/#4 接手）。
 
 use crate::app::{AppShared, Command};
 use crate::config::Config;
 use crate::log;
 use crate::mihomo::{self, MihomoClient, MihomoError};
+use crate::sysproxy;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,6 +17,8 @@ use std::time::{Duration, Instant};
 pub const STATUS_MONITORING: &str = "监控中";
 /// 控制端口不可达 / 401 / 超时 / HTTP 错误时的状态提示（下一轮自动重试）。
 pub const STATUS_OPEN_CONTROLLER: &str = "请在 Clash Verge 打开外部控制（127.0.0.1:9097）";
+/// 系统代理写注册表失败时的状态行前缀（后接可读原因；下一轮或下次刷新后恢复常态）。
+pub const STATUS_PROXY_ERROR_PREFIX: &str = "系统代理设置失败：";
 
 const SLEEP_STEP: Duration = Duration::from_millis(100);
 
@@ -26,6 +29,7 @@ pub struct WorkerState {
     last_node: Option<String>,
     last_delay_ok: Option<bool>,
     last_error: Option<String>,
+    last_system_proxy: Option<bool>,
 }
 
 /// 一轮探测的结果（供测试与后续 #5 复用）。
@@ -57,8 +61,9 @@ fn worker_loop(shared: Arc<AppShared>) {
     let mut due = Instant::now();
 
     loop {
-        // 处理命令队列：Exit 立即退出；RefreshNow 立即跑一轮；开关命令本 ticket 不消费
-        // （UI 已按 T1 占位逻辑改了对应字段；Clash 占位还会改 status，这里立刻重跑一轮用真实结果覆盖）。
+        // 处理命令队列：Exit 立即退出；RefreshNow 立即跑一轮；系统代理开关立即写注册表并回写快照；
+        // Clash 开关暂按 T2 约定触发一次重跑覆盖 UI 占位（#4 接真实启停）；
+        // 自动切换开关由 UI 侧维护 config/快照（#5 接真实逻辑）。
         let mut refresh = false;
         while let Some(cmd) = shared.poll_command() {
             match cmd {
@@ -68,7 +73,13 @@ fn worker_loop(shared: Arc<AppShared>) {
                 }
                 Command::RefreshNow => refresh = true,
                 Command::ToggleClash(_) => refresh = true,
-                Command::ToggleAutoSwitch(_) | Command::ToggleSystemProxy(_) => {}
+                Command::ToggleAutoSwitch(_) => {}
+                Command::ToggleSystemProxy(_desired) => {
+                    // 设计说明：不信 UI 传来的目标布尔值，按执行时注册表真实值取反，
+                    // 避免快照过时/失败后 UI 与真实状态不一致时点一下没反应或写到错误方向。
+                    let target = !sysproxy::is_enabled();
+                    let _ = apply_system_proxy(&shared, target);
+                }
             }
         }
         if refresh {
@@ -96,7 +107,77 @@ fn worker_loop(shared: Arc<AppShared>) {
     }
 }
 
-/// 执行一轮：探活 → 读当前节点 → 如为具体节点则测延迟 → 写快照 + 日志。
+/// 写入系统代理并更新快照（#3 开关命令与 #4「关 Clash 前自动关系统代理」共用）。
+///
+/// - 写入前/失败后都以注册表真实值回写 `Snapshot.system_proxy`；
+/// - 失败时写 `Snapshot.status = "系统代理设置失败：<原因>"`、记 ERROR 日志；
+/// - 成功时若状态行还停留在上一次失败提示，恢复为按 `port_reachable` 推出的常态文字；
+/// - 返回写后重新读取确认的真实状态，失败返回可读原因。
+pub fn apply_system_proxy(shared: &AppShared, target: bool) -> Result<bool, String> {
+    apply_system_proxy_with(
+        shared,
+        target,
+        sysproxy::write_enabled,
+        sysproxy::is_enabled,
+        sysproxy::notify_system_changed,
+    )
+}
+
+/// `apply_system_proxy` 的内部实现；注册表读写与系统通知可注入（单测错误路径用，不碰真实注册表）。
+fn apply_system_proxy_with<W, R, N>(
+    shared: &AppShared,
+    target: bool,
+    write: W,
+    read_enabled: R,
+    notify: N,
+) -> Result<bool, String>
+where
+    W: FnOnce(bool, u16) -> Result<(), String>,
+    R: Fn() -> bool,
+    N: FnOnce(),
+{
+    let port = shared
+        .config
+        .lock()
+        .map(|cfg| cfg.proxy_port)
+        .unwrap_or(7897);
+    match write(target, port) {
+        Ok(()) => {
+            let actual = read_enabled();
+            shared.update_snapshot(|s| {
+                s.system_proxy = actual;
+                if s.status.starts_with(STATUS_PROXY_ERROR_PREFIX) {
+                    s.status = if s.port_reachable {
+                        STATUS_MONITORING.to_string()
+                    } else {
+                        STATUS_OPEN_CONTROLLER.to_string()
+                    };
+                }
+            });
+            log::info(&format!(
+                "系统代理已{}（ProxyServer={}）",
+                if actual { "开启" } else { "关闭" },
+                sysproxy::proxy_server_for(port)
+            ));
+            // 先回写 UI 快照，再通知系统刷新（广播可能耗时数百毫秒，不拖慢开关观感）
+            notify();
+            Ok(actual)
+        }
+        Err(err) => {
+            let actual = read_enabled();
+            let message = format!("{STATUS_PROXY_ERROR_PREFIX}{err}");
+            log::error(&format!("设置系统代理失败（目标={target}）: {err}"));
+            let snap_msg = message.clone();
+            shared.update_snapshot(|s| {
+                s.system_proxy = actual;
+                s.status = snap_msg;
+            });
+            Err(message)
+        }
+    }
+}
+
+/// 执行一轮：探活 → 读当前节点 → 如为具体节点则测延迟 → 读系统代理真实状态 → 写快照 + 日志。
 pub fn run_round(shared: &AppShared, state: &mut WorkerState) -> RoundOutcome {
     let cfg = shared
         .config
@@ -110,7 +191,22 @@ pub fn run_round(shared: &AppShared, state: &mut WorkerState) -> RoundOutcome {
         Duration::from_millis(timeout_ms as u64),
     );
 
-    match probe(&client, &cfg) {
+    let probe_result = probe(&client, &cfg);
+
+    // 每轮都以注册表真实值为准：外部（系统设置 / Clash Verge）改了系统代理，下一轮即可反映。
+    // 放在探测之后读取，避免探测阻塞期间（连接被拒绝约 2s / 超时）值已变化却写入旧值。
+    let system_proxy = sysproxy::is_enabled();
+    if state.last_system_proxy != Some(system_proxy) {
+        let text = if system_proxy { "开" } else { "关" };
+        if state.last_system_proxy.is_some() {
+            log::info(&format!("系统代理状态变更: {text}"));
+        } else {
+            log::info(&format!("系统代理当前状态: {text}"));
+        }
+        state.last_system_proxy = Some(system_proxy);
+    }
+
+    match probe_result {
         Ok(probe) => {
             let reachable = true;
             let Probe {
@@ -156,6 +252,7 @@ pub fn run_round(shared: &AppShared, state: &mut WorkerState) -> RoundOutcome {
                 s.delay_ms = delay_ms;
                 s.port_reachable = reachable;
                 s.switching = false;
+                s.system_proxy = system_proxy;
                 s.status = STATUS_MONITORING.to_string();
             });
 
@@ -185,6 +282,7 @@ pub fn run_round(shared: &AppShared, state: &mut WorkerState) -> RoundOutcome {
                 s.delay_ms = None;
                 s.port_reachable = false;
                 s.switching = false;
+                s.system_proxy = system_proxy;
                 s.status = STATUS_OPEN_CONTROLLER.to_string();
             });
 
@@ -322,10 +420,12 @@ mod tests {
             MockReply::json(200, r#"{"delay": 72}"#),
         );
         let shared = shared_with(&server.base_url(), 1000);
-        // 先把本 ticket 不拥有的字段设成特定值，确认 worker 不会动它们
+        let real_system_proxy = sysproxy::is_enabled();
+        // auto_switch / clash_running 不归本 ticket 管，设成特定值确认 worker 不会动它们；
+        // system_proxy 设成与真实注册表值相反，验证 run_round 会用真实值覆盖（只读注册表）。
         shared.update_snapshot(|s| {
             s.auto_switch = false;
-            s.system_proxy = true;
+            s.system_proxy = !real_system_proxy;
             s.clash_running = false;
         });
 
@@ -341,9 +441,9 @@ mod tests {
         assert_eq!(snap.delay_ms, Some(72));
         assert!(snap.port_reachable);
         assert_eq!(snap.status, STATUS_MONITORING);
-        // 不动其他 ticket 的字段
+        // 不动其他 ticket 的字段；system_proxy 以注册表真实值为准
         assert!(!snap.auto_switch);
-        assert!(snap.system_proxy);
+        assert_eq!(snap.system_proxy, real_system_proxy);
         assert!(!snap.clash_running);
 
         let targets: Vec<String> = server.requests().into_iter().map(|r| r.target).collect();
@@ -500,6 +600,82 @@ mod tests {
         // 控制端口实际不可达：worker 以真实结果覆盖 UI 占位 status，但不动 clash_running
         assert_eq!(snap.status, STATUS_OPEN_CONTROLLER);
         assert!(snap.clash_running);
+    }
+
+    #[test]
+    fn apply_system_proxy_write_failure_sets_status_without_panic() {
+        let shared = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        shared.update_snapshot(|s| {
+            s.system_proxy = false;
+            s.status = STATUS_MONITORING.to_string();
+        });
+
+        let result = apply_system_proxy_with(
+            &shared,
+            true,
+            |_target, _port| Err("模拟写入失败".to_string()),
+            || false,
+            || {},
+        );
+        assert!(result.is_err());
+        let snap = shared.snapshot();
+        assert!(!snap.system_proxy);
+        assert_eq!(snap.status, "系统代理设置失败：模拟写入失败");
+
+        // 连续失败也不 panic，状态行更新为最新原因
+        let result2 = apply_system_proxy_with(
+            &shared,
+            true,
+            |_target, _port| Err("模拟拒绝访问".to_string()),
+            || false,
+            || {},
+        );
+        assert!(result2.is_err());
+        assert_eq!(shared.snapshot().status, "系统代理设置失败：模拟拒绝访问");
+    }
+
+    #[test]
+    fn apply_system_proxy_success_updates_snapshot_and_clears_error_status() {
+        let shared = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        shared.update_snapshot(|s| {
+            s.system_proxy = false;
+            s.port_reachable = true;
+            s.status = format!("{STATUS_PROXY_ERROR_PREFIX}旧错误");
+        });
+
+        let mut seen_target = false;
+        let mut seen_port = 0u16;
+        let result = apply_system_proxy_with(
+            &shared,
+            true,
+            |target, port| {
+                seen_target = target;
+                seen_port = port;
+                Ok(())
+            },
+            || true,
+            || {},
+        );
+        assert_eq!(result, Ok(true));
+        assert!(seen_target);
+        assert_eq!(seen_port, 7897);
+        let snap = shared.snapshot();
+        assert!(snap.system_proxy);
+        assert_eq!(snap.status, STATUS_MONITORING);
+
+        // 非错误状态不被成功路径改写
+        shared.update_snapshot(|s| s.status = "已切到 香港 01".to_string());
+        let result2 = apply_system_proxy_with(
+            &shared,
+            false,
+            |_target, _port| Ok(()),
+            || false,
+            || {},
+        );
+        assert_eq!(result2, Ok(false));
+        let snap2 = shared.snapshot();
+        assert!(!snap2.system_proxy);
+        assert_eq!(snap2.status, "已切到 香港 01");
     }
 
     #[test]

@@ -747,9 +747,9 @@ unsafe fn handle_click(ctx: &mut WindowCtx, hwnd: HWND, hit: Hit) {
             if !snap.system_proxy_enabled() {
                 return;
             }
-            let new_value = !snap.system_proxy;
-            ctx.shared.update_snapshot(|s| s.system_proxy = new_value);
-            ctx.shared.send_command(Command::ToggleSystemProxy(new_value));
+            // 不做乐观翻转：只通知工作线程写注册表，真实结果由 worker 回写快照
+            // （写失败时状态行显示错误提示，开关保持注册表真实值）。
+            ctx.shared.send_command(Command::ToggleSystemProxy(!snap.system_proxy));
         }
         Hit::ClashSwitch => {
             let snap = ctx.shared.snapshot();

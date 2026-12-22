@@ -31,7 +31,7 @@ pub struct Snapshot {
     pub delay_ms: Option<u32>,
     /// 自动切换开关状态。
     pub auto_switch: bool,
-    /// 系统代理开关状态（真实值由 T3 从注册表读取）。
+    /// 系统代理开关状态（真实值由 worker 每轮从注册表读取，不写进 config）。
     pub system_proxy: bool,
     /// Clash Verge 主程序是否在运行（T4 填）。
     pub clash_running: bool,
@@ -76,7 +76,7 @@ impl Snapshot {
 pub enum Command {
     /// 用户点了「自动切换」，参数为目标状态。
     ToggleAutoSwitch(bool),
-    /// 用户点了「系统代理」，参数为目标状态。
+    /// 用户点了「系统代理」，参数为 UI 侧目标状态（worker 以注册表真实值取反为准）。
     ToggleSystemProxy(bool),
     /// 用户点了「Clash」，参数为目标状态（true=启动）。
     ToggleClash(bool),
