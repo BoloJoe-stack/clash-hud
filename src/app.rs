@@ -1,10 +1,10 @@
 //! 应用级共享状态：快照（UI 读）、命令通道（UI → 工作线程）、配置。
 //!
-//! 线程模型（为后续 ticket 预留）：
-//! - 后台工作线程改 `snapshot` 后调用 [`AppShared::post_update`]（或 `update_snapshot`），
+//! 线程模型：
+//! - 后台工作线程（`worker::spawn`）改 `snapshot` 后调用 [`AppShared::post_update`]（或 `update_snapshot`），
 //!   向窗口投递 `WM_APP_UPDATE`，UI 线程收到后重绘；
 //! - UI 线程点击开关 → [`AppShared::send_command`] 把 [`Command`] 发进 mpsc 通道，
-//!   工作线程从 [`AppShared::poll_command`] 取；T1 尚未启动工作线程，通道壳子已就位。
+//!   工作线程从 [`AppShared::poll_command`] 取。
 
 use crate::config::{self, Config, WindowPos};
 use std::path::PathBuf;
@@ -91,8 +91,7 @@ pub struct AppShared {
     pub config: Mutex<Config>,
     pub config_path: PathBuf,
     cmd_tx: Sender<Command>,
-    /// 留给后台工作线程接收命令；T1 不启动工作线程，只持有以避免通道关闭。
-    #[allow(dead_code)]
+    /// 留给后台工作线程接收命令（`worker` 轮询）。
     cmd_rx: Mutex<Receiver<Command>>,
     hwnd: AtomicIsize,
 }
@@ -161,8 +160,7 @@ impl AppShared {
         self.cmd_tx.send(cmd).is_ok()
     }
 
-    /// 工作线程取命令（T1 未启用；供 T2–T5 使用）。
-    #[allow(dead_code)]
+    /// 工作线程取命令（非阻塞）。
     pub fn poll_command(&self) -> Option<Command> {
         self.cmd_rx
             .lock()

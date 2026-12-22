@@ -249,9 +249,10 @@ impl Renderer {
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
+        // 状态行需要完整容纳「请在 Clash Verge 打开外部控制（127.0.0.1:9097）」提示
         let status_fmt = make_format(
             &dwrite,
-            10.5,
+            9.5,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;

@@ -7,10 +7,12 @@
 mod app;
 mod config;
 mod log;
+mod mihomo;
 mod tray;
 mod window;
+mod worker;
 
-use app::AppShared;
+use app::{AppShared, Command};
 use std::time::Duration;
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM};
@@ -68,11 +70,20 @@ fn main() {
 
     let shared = AppShared::new(outcome.config, path);
 
+    // 后台工作线程：周期探测 mihomo 控制端口并更新 Snapshot（退出时通知并 join）
+    let worker = worker::spawn(shared.clone());
+
     match window::run(shared.clone()) {
         Ok(()) => {}
         Err(err) => {
             log::error(&format!("窗口运行失败: {err}"));
         }
+    }
+
+    // 通知工作线程退出并等待其结束（HTTP 超时有上限，不会长期挂住进程）
+    shared.send_command(Command::Exit);
+    if worker.join().is_err() {
+        log::warn("后台工作线程异常结束");
     }
 
     // 兜底保存（正常退出路径已在托盘「退出」时保存过）
