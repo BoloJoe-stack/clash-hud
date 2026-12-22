@@ -234,7 +234,6 @@ impl MihomoClient {
     }
 
     /// `PUT /proxies/{group}`，body `{"name": "<node>"}`：切换组的当前选中项。
-    #[allow(dead_code)]
     pub fn select(&self, group: &str, node: &str) -> Result<(), MihomoError> {
         let parsed = parse_base_url(&self.base_url)?;
         let path = join_path(&parsed.base_path, &format!("/proxies/{}", percent_encode(group)));

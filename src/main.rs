@@ -9,6 +9,7 @@ mod clash_proc;
 mod config;
 mod log;
 mod mihomo;
+mod monitor;
 mod sysproxy;
 mod tray;
 mod window;

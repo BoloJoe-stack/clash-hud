@@ -734,13 +734,8 @@ unsafe fn handle_click(ctx: &mut WindowCtx, hwnd: HWND, hit: Hit) {
             if !snap.auto_switch_enabled() {
                 return;
             }
-            let new_value = !snap.auto_switch;
-            ctx.shared.update_snapshot(|s| s.auto_switch = new_value);
-            ctx.shared.set_auto_switch(new_value);
-            ctx.shared.send_command(Command::ToggleAutoSwitch(new_value));
-            if let Err(err) = ctx.shared.save_config() {
-                log::warn(&format!("保存配置失败: {err}"));
-            }
+            // 不做乐观翻转：只通知工作线程按真实配置取反、持久化并回写快照/状态
+            ctx.shared.send_command(Command::ToggleAutoSwitch(!snap.auto_switch));
         }
         Hit::ProxySwitch => {
             let snap = ctx.shared.snapshot();

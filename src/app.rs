@@ -22,7 +22,7 @@ pub const WM_APP_TRAY: u32 = 0x8000 + 2;
 /// 单实例激活消息名（RegisterWindowMessageW）。
 pub const ACTIVATE_MESSAGE_NAME: &str = "ClashHudActivateMessage";
 
-/// UI 渲染用的状态快照。T1 只做占位，T2–T5 往这些字段里填真实数据。
+/// UI 渲染用的状态快照（由后台工作线程每轮刷新，叠加各开关命令的即时回写）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     /// 当前选中节点名；空字符串或 "--" 表示无数据。

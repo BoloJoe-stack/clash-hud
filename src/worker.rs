@@ -1,26 +1,28 @@
 //! 后台工作线程：周期探活 mihomo 控制端口、读取「节点选择」当前节点、测延迟并更新快照；
-//! 同时每轮读取 Windows 系统代理注册表真实状态（#3）、检测 Clash Verge 进程并执行其启停开关（#4）。
+//! 同时每轮读取 Windows 系统代理注册表真实状态（#3）、检测 Clash Verge 进程并执行其启停开关（#4），
+//! 并运行自动切换引擎（#5：连续失败判定、并发测候选池、切到最低延迟可用节点、持久化开关）。
 //!
-//! 状态优先级（SPEC）：Clash 未运行 > 外部控制端口不可用 > 候选池全部不可用 > 已切到 X（#5）> 监控中。
-//! Clash 未运行时短路（不连 9097），但仍刷新 `system_proxy` 真实值；`auto_switch` 的真实逻辑归 #5。
+//! 状态优先级统一由 `monitor::resolve_status` 决定：
+//! Clash 未运行 > 外部控制端口不可用 > 候选池全部不可用 > 短暂提示（已切到 X / 切换失败）> 监控中/已暂停。
+//! Clash 未运行时短路（不连 9097），但仍刷新 `system_proxy` 真实值。
 
 use crate::app::{AppShared, Command};
 use crate::clash_proc;
 use crate::config::Config;
 use crate::log;
 use crate::mihomo::{self, MihomoClient, MihomoError};
+use crate::monitor::{
+    self, MihomoController, MonitorState, StatusInputs, StepDecision, StepInput, SwitchReport,
+    DEFAULT_SWITCH_WORKERS,
+};
 use crate::sysproxy;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// 控制端口可达且读到当前节点时的状态文字。
-pub const STATUS_MONITORING: &str = "监控中";
-/// 控制端口不可达 / 401 / 超时 / HTTP 错误时的状态提示（下一轮自动重试）。
-pub const STATUS_OPEN_CONTROLLER: &str = "请在 Clash Verge 打开外部控制（127.0.0.1:9097）";
-/// Clash Verge 主程序未运行时的状态文字（最高优先级）。
-pub const STATUS_CLASH_NOT_RUNNING: &str = "Clash 未运行";
+pub use crate::monitor::{STATUS_CLASH_NOT_RUNNING, STATUS_OPEN_CONTROLLER};
+
 /// 点击「Clash」启动后、等待控制端口期间的过渡状态文字。
 pub const STATUS_CLASH_STARTING: &str = "正在启动 Clash Verge…";
 /// 系统代理写注册表失败时的状态行前缀（后接可读原因；下一轮或下次刷新后恢复常态）。
@@ -38,7 +40,7 @@ const START_POLL_STEP: Duration = Duration::from_millis(100);
 /// 单次控制端口 TCP 可达性检查的超时。
 const PORT_CHECK_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// 工作线程跨轮次的日志去重状态（避免每 30s 刷屏）。
+/// 工作线程跨轮次的日志去重状态与自动切换状态机（避免每 30s 刷屏）。
 #[derive(Debug, Default)]
 pub struct WorkerState {
     last_reachable: Option<bool>,
@@ -47,6 +49,8 @@ pub struct WorkerState {
     last_error: Option<String>,
     last_system_proxy: Option<bool>,
     last_clash_running: Option<bool>,
+    /// 自动切换状态机（失败计数、基准节点、候选池耗尽/短暂提示）。
+    pub monitor: MonitorState,
 }
 
 /// 一轮探测的结果（供测试与后续 #5 复用）。
@@ -63,6 +67,8 @@ struct Probe {
     node_name: String,
     delay_ms: Option<u32>,
     delay_error: Option<String>,
+    /// 当前节点是否为具体节点（子组/DIRECT/空为 false）。
+    concrete: bool,
 }
 
 /// 启动后台工作线程。主线程退出前发 `Command::Exit` 并 `join` 该句柄。
@@ -92,7 +98,7 @@ where
     loop {
         // 处理命令队列：Exit 立即退出；RefreshNow 立即跑一轮；系统代理开关立即写注册表并回写快照；
         // Clash 开关按执行时真实运行态启停（启动时在其中分步等待控制端口，期间仍处理命令）；
-        // 自动切换开关由 UI 侧维护 config/快照（#5 接真实逻辑）。
+        // 自动切换开关按 config 真实值取反、立即持久化并回写快照/状态。
         let mut refresh = false;
         loop {
             let Some(cmd) = pending.take().or_else(|| shared.poll_command()) else {
@@ -147,7 +153,37 @@ where
                         }
                     }
                 }
-                Command::ToggleAutoSwitch(_) => {}
+                Command::ToggleAutoSwitch(_desired) => {
+                    // 与 ToggleSystemProxy / ToggleClash 一致：不信 UI 传入的目标布尔值，
+                    // 按 config 中的真实值取反执行（config 为源，快照由 worker 回写）。
+                    let current = shared
+                        .config
+                        .lock()
+                        .map(|cfg| cfg.auto_switch)
+                        .unwrap_or(true);
+                    let new_value = !current;
+                    shared.set_auto_switch(new_value);
+                    state.monitor.reset_transient();
+                    if let Err(err) = shared.save_config() {
+                        log::warn(&format!("保存配置失败（auto_switch={new_value}）: {err}"));
+                    }
+                    log::info(&format!(
+                        "自动切换已{}",
+                        if new_value { "开启" } else { "关闭（已暂停）" }
+                    ));
+                    let snap = shared.snapshot();
+                    let status = monitor::resolve_status(&StatusInputs {
+                        clash_running: snap.clash_running,
+                        port_reachable: snap.port_reachable,
+                        pool_exhausted: state.monitor.pool_exhausted(),
+                        notice: state.monitor.notice_text(),
+                        auto_switch: new_value,
+                    });
+                    shared.update_snapshot(|s| {
+                        s.auto_switch = new_value;
+                        s.status = status;
+                    });
+                }
                 Command::ToggleSystemProxy(_desired) => {
                     // 设计说明：不信 UI 传来的目标布尔值，按执行时注册表真实值取反，
                     // 避免快照过时/失败后 UI 与真实状态不一致时点一下没反应或写到错误方向。
@@ -221,11 +257,13 @@ where
             shared.update_snapshot(|s| {
                 s.system_proxy = actual;
                 if s.status.starts_with(STATUS_PROXY_ERROR_PREFIX) {
-                    s.status = if s.port_reachable {
-                        STATUS_MONITORING.to_string()
-                    } else {
-                        STATUS_OPEN_CONTROLLER.to_string()
-                    };
+                    s.status = monitor::resolve_status(&StatusInputs {
+                        clash_running: s.clash_running,
+                        port_reachable: s.port_reachable,
+                        pool_exhausted: false,
+                        notice: None,
+                        auto_switch: s.auto_switch,
+                    });
                 }
             });
             log::info(&format!(
@@ -366,6 +404,7 @@ fn reset_round_state(state: &mut WorkerState) {
     state.last_node = None;
     state.last_delay_ok = None;
     state.last_error = None;
+    state.monitor.reset();
 }
 
 /// 拉起 Clash Verge 的结果。
@@ -604,6 +643,7 @@ where
             s.port_reachable = false;
             s.switching = false;
             s.system_proxy = system_proxy;
+            s.auto_switch = cfg.auto_switch;
             s.status = STATUS_CLASH_NOT_RUNNING.to_string();
         });
         return RoundOutcome {
@@ -632,42 +672,135 @@ where
         Ok(probe) => {
             let reachable = true;
             let Probe {
-                node_name,
-                delay_ms,
+                mut node_name,
+                mut delay_ms,
                 delay_error,
+                concrete,
             } = probe;
 
-            if state.last_reachable == Some(false) {
+            // 自动切换状态机：具体节点才参与判定；非具体节点（子组/DIRECT/空）传 None → 跳过。
+            let delay_ok = concrete && delay_error.is_none() && delay_ms.is_some();
+            let prev_fail = state.monitor.fail_count();
+            let prev_baseline = state.monitor.baseline().map(str::to_string);
+            let decision = state.monitor.step(&StepInput {
+                auto_switch: cfg.auto_switch,
+                current: if concrete { Some(node_name.as_str()) } else { None },
+                delay_ok,
+                fail_threshold: cfg.fail_threshold.max(1),
+            });
+
+            // 外部手动切换（本轮 now 与上轮基准不同）：以新节点为基准、计数清零（不回切）
+            if let (Some(old), Some(new)) = (prev_baseline.as_deref(), state.monitor.baseline()) {
+                if old != new {
+                    log::info(&format!(
+                        "检测到节点已由外部切换：{old} → {new}，以新节点为基准并清零失败计数"
+                    ));
+                }
+            }
+
+            if let (Some(err), _) = (&delay_error, delay_ms) {
+                let node_changed = state.last_node.as_deref() != Some(node_name.as_str());
+                if node_changed || state.last_delay_ok != Some(false) {
+                    log::warn(&format!("节点 {node_name} 延迟测试失败: {err}"));
+                }
+            }
+
+            let mut switched = false;
+            match &decision {
+                StepDecision::Healthy => {
+                    if prev_fail > 0 {
+                        log::info(&format!(
+                            "节点 {node_name} 延迟恢复正常，失败计数清零（此前连续失败 {prev_fail} 次）"
+                        ));
+                    }
+                }
+                StepDecision::Failing { count, threshold } => {
+                    if *count > 1 {
+                        log::warn(&format!(
+                            "节点 {node_name} 连续失败 {count}/{threshold} 次"
+                        ));
+                    }
+                }
+                StepDecision::TriggerSwitch => {
+                    log::warn(&format!(
+                        "节点 {node_name} 连续失败达到阈值 {}，开始测候选池并自动切换",
+                        cfg.fail_threshold.max(1)
+                    ));
+                    // 切换期间置 switching=true（UI 可据此显示切换态）；候选测速受超时与有界并发约束。
+                    shared.update_snapshot(|s| s.switching = true);
+                    let controller = MihomoController::new(client.clone(), &cfg);
+                    let report =
+                        monitor::run_switch(&controller, &cfg.regions, DEFAULT_SWITCH_WORKERS);
+                    match report {
+                        SwitchReport::Switched {
+                            from,
+                            to,
+                            delay_ms: target_delay,
+                        } => {
+                            state.monitor.on_switched(&to);
+                            log::info(&format!(
+                                "自动切换成功：{from} → {to}（延迟 {target_delay} ms）"
+                            ));
+                            node_name = to;
+                            delay_ms = Some(target_delay);
+                            switched = true;
+                        }
+                        SwitchReport::NoCandidate { from, considered } => {
+                            state.monitor.on_pool_unavailable();
+                            log::warn(&format!(
+                                "候选池全部不可用（候选 {considered} 个），保持当前节点 {from}，下一轮再试"
+                            ));
+                        }
+                        SwitchReport::SelectFailed { to, error } => {
+                            state.monitor.on_switch_failed(&error);
+                            log::error(&format!(
+                                "自动切换失败：切换到 {to} 时出错（{error}）"
+                            ));
+                        }
+                        SwitchReport::LookupFailed { error } => {
+                            state.monitor.on_switch_failed(&error);
+                            log::error(&format!("自动切换失败：{error}"));
+                        }
+                    }
+                }
+                StepDecision::Skip | StepDecision::Paused => {}
+            }
+
+            // 日志去重状态：节点/延迟/连通性（放在切换之后，使本轮快照与日志反映最终节点）
+            let recovered = state.last_reachable == Some(false);
+            let node_changed = state.last_node.as_deref() != Some(node_name.as_str());
+            state.last_reachable = Some(true);
+            state.last_error = None;
+            if delay_error.is_some() {
+                state.last_delay_ok = Some(false);
+            } else if concrete && delay_ms.is_some() {
+                state.last_delay_ok = Some(true);
+            } else {
+                state.last_delay_ok = None;
+            }
+            if recovered {
                 log::info(&format!(
                     "控制端口已恢复（{}），当前节点: {}，延迟: {}",
                     cfg.controller_url,
                     node_name,
                     format_delay(delay_ms)
                 ));
-            } else if state.last_node.as_deref() != Some(node_name.as_str()) {
+            } else if node_changed && !switched {
                 log::info(&format!(
                     "当前节点: {}，延迟: {}",
                     node_name,
                     format_delay(delay_ms)
                 ));
             }
-
-            match (&delay_error, delay_ms) {
-                (Some(err), _) => {
-                    let node_changed = state.last_node.as_deref() != Some(node_name.as_str());
-                    if node_changed || state.last_delay_ok != Some(false) {
-                        log::warn(&format!("节点 {} 延迟测试失败: {err}", node_name));
-                    }
-                    state.last_delay_ok = Some(false);
-                }
-                (None, Some(_)) => state.last_delay_ok = Some(true),
-                (None, None) => state.last_delay_ok = None,
-            }
-
-            state.last_reachable = Some(true);
             state.last_node = Some(node_name.clone());
-            state.last_error = None;
 
+            let status = monitor::resolve_status(&StatusInputs {
+                clash_running: true,
+                port_reachable: true,
+                pool_exhausted: state.monitor.pool_exhausted(),
+                notice: state.monitor.notice_text(),
+                auto_switch: cfg.auto_switch,
+            });
             let node_for_snap = node_name.clone();
             shared.update_snapshot(|s| {
                 s.clash_running = true;
@@ -676,7 +809,8 @@ where
                 s.port_reachable = reachable;
                 s.switching = false;
                 s.system_proxy = system_proxy;
-                s.status = STATUS_MONITORING.to_string();
+                s.auto_switch = cfg.auto_switch;
+                s.status = status;
             });
 
             RoundOutcome {
@@ -707,6 +841,7 @@ where
                 s.port_reachable = false;
                 s.switching = false;
                 s.system_proxy = system_proxy;
+                s.auto_switch = cfg.auto_switch;
                 s.status = STATUS_OPEN_CONTROLLER.to_string();
             });
 
@@ -730,6 +865,7 @@ fn probe(client: &MihomoClient, cfg: &Config) -> Result<Probe, MihomoError> {
             node_name: "--".to_string(),
             delay_ms: None,
             delay_error: None,
+            concrete: false,
         });
     }
 
@@ -741,6 +877,7 @@ fn probe(client: &MihomoClient, cfg: &Config) -> Result<Probe, MihomoError> {
             node_name: now,
             delay_ms: None,
             delay_error: None,
+            concrete: false,
         });
     }
 
@@ -749,14 +886,16 @@ fn probe(client: &MihomoClient, cfg: &Config) -> Result<Probe, MihomoError> {
             node_name: now,
             delay_ms: Some(ms),
             delay_error: None,
+            concrete: true,
         }),
-        // secret 错误按连接失败处理（状态提示 + 下一轮重试）
+        // secret 错误按连接失败处理（状态提示 + 下一轮重试，不参与节点失败计数）
         Err(MihomoError::Unauthorized) => Err(MihomoError::Unauthorized),
-        // 节点测速失败（超时/非 200/错误 JSON）：只把延迟显示为 `--`，不判死、不切换（#5 接手）
+        // 节点测速失败（超时/非 200/错误 JSON）：延迟显示为 `--`，交给自动切换状态机计数/判定
         Err(err) => Ok(Probe {
             node_name: now,
             delay_ms: None,
             delay_error: Some(err.to_string()),
+            concrete: true,
         }),
     }
 }
@@ -772,6 +911,7 @@ fn format_delay(delay_ms: Option<u32>) -> String {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::monitor::STATUS_MONITORING;
     use crate::mihomo::test_support::{MockReply, MockServer};
     use serde_json::json;
     use std::cell::{Cell, RefCell};
@@ -852,7 +992,7 @@ mod tests {
         );
         let shared = shared_with(&server.base_url(), 1000);
         let real_system_proxy = sysproxy::is_enabled();
-        // auto_switch 不归 worker 管，设成特定值确认不被改动；
+        // auto_switch 在快照里先设成与 config 相反，验证 worker 每轮按 config（源）同步快照；
         // system_proxy 设成与真实注册表值相反，验证 run_round 会用真实值覆盖（只读注册表）；
         // clash_running 设成相反值，验证 run_round 按注入的运行态覆写为 true。
         shared.update_snapshot(|s| {
@@ -873,8 +1013,8 @@ mod tests {
         assert_eq!(snap.delay_ms, Some(72));
         assert!(snap.port_reachable);
         assert_eq!(snap.status, STATUS_MONITORING);
-        // auto_switch 不动；system_proxy 以注册表真实值为准；clash_running 反映真实运行态
-        assert!(!snap.auto_switch);
+        // auto_switch 与 config 同步（默认开）；system_proxy 以注册表真实值为准；clash_running 反映真实运行态
+        assert!(snap.auto_switch);
         assert_eq!(snap.system_proxy, real_system_proxy);
         assert!(snap.clash_running);
 
@@ -1515,6 +1655,403 @@ mod tests {
             "结束 Clash 失败：强制结束 clash-verge.exe 失败: 拒绝访问"
         );
         assert!(!snap.system_proxy);
+    }
+
+    fn wait_until<F: Fn() -> bool>(cond: F) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    struct SwitchState {
+        now: String,
+        nodes: Vec<(&'static str, &'static str)>,
+        delays: std::collections::HashMap<&'static str, Option<u32>>,
+        selects: Vec<String>,
+        delay_hits: std::collections::HashMap<String, u32>,
+    }
+
+    /// 有状态的 mock mihomo：支持 /proxies、组查询、delay、PUT 切换（切换后更新 now）。
+    struct SwitchMock {
+        server: MockServer,
+        state: Arc<std::sync::Mutex<SwitchState>>,
+    }
+
+    impl SwitchMock {
+        fn start(
+            now: &str,
+            nodes: &[(&'static str, &'static str)],
+            delays: &[(&'static str, Option<u32>)],
+        ) -> Self {
+            let state = Arc::new(std::sync::Mutex::new(SwitchState {
+                now: now.to_string(),
+                nodes: nodes.to_vec(),
+                delays: delays.iter().cloned().collect(),
+                selects: Vec::new(),
+                delay_hits: std::collections::HashMap::new(),
+            }));
+            let st = state.clone();
+            let server = MockServer::start(move |req| {
+                let group_path = "/proxies/%E8%8A%82%E7%82%B9%E9%80%89%E6%8B%A9";
+                if req.method == "PUT" && req.target == group_path {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null);
+                    let name = body
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let mut g = st.lock().unwrap();
+                    g.selects.push(name.clone());
+                    g.now = name;
+                    return MockReply::status(204);
+                }
+                if req.target == "/proxies" {
+                    let g = st.lock().unwrap();
+                    let mut proxies = serde_json::Map::new();
+                    for (name, kind) in &g.nodes {
+                        proxies.insert((*name).to_string(), json!({"type": kind, "alive": true}));
+                    }
+                    proxies.insert(
+                        "自动选择".to_string(),
+                        json!({"type": "URLTest", "now": "", "all": []}),
+                    );
+                    proxies.insert("DIRECT".to_string(), json!({"type": "Direct"}));
+                    proxies.insert(
+                        "节点选择".to_string(),
+                        json!({"type": "Selector", "now": g.now, "all": group_all(&g.nodes)}),
+                    );
+                    return MockReply::json(200, &json!({ "proxies": proxies }).to_string());
+                }
+                if req.target == group_path {
+                    let g = st.lock().unwrap();
+                    return MockReply::json(
+                        200,
+                        &json!({
+                            "name": "节点选择",
+                            "type": "Selector",
+                            "now": g.now,
+                            "all": group_all(&g.nodes)
+                        })
+                        .to_string(),
+                    );
+                }
+                if req.target.starts_with("/proxies/") && req.target.contains("/delay?") {
+                    let rest = req.target.strip_prefix("/proxies/").unwrap();
+                    let encoded = rest.split("/delay?").next().unwrap();
+                    let mut g = st.lock().unwrap();
+                    let found = g
+                        .nodes
+                        .iter()
+                        .find(|(name, _)| mihomo::percent_encode(name) == encoded)
+                        .map(|(name, _)| *name);
+                    if let Some(name) = found {
+                        *g.delay_hits.entry(name.to_string()).or_insert(0) += 1;
+                        let delay = g.delays.get(name).copied().flatten();
+                        return match delay {
+                            Some(ms) => MockReply::json(200, &json!({"delay": ms}).to_string()),
+                            None => MockReply::json(504, r#"{"message":"Timeout"}"#),
+                        };
+                    }
+                    return MockReply::status(404);
+                }
+                MockReply::status(404)
+            });
+            Self { server, state }
+        }
+
+        fn base_url(&self) -> String {
+            self.server.base_url()
+        }
+
+        fn current(&self) -> String {
+            self.state.lock().unwrap().now.clone()
+        }
+
+        fn selects(&self) -> Vec<String> {
+            self.state.lock().unwrap().selects.clone()
+        }
+
+        fn delay_hits(&self, name: &str) -> u32 {
+            *self
+                .state
+                .lock()
+                .unwrap()
+                .delay_hits
+                .get(name)
+                .unwrap_or(&0)
+        }
+
+        fn set_delay(&self, name: &'static str, ms: Option<u32>) {
+            self.state.lock().unwrap().delays.insert(name, ms);
+        }
+    }
+
+    fn group_all(nodes: &[(&'static str, &'static str)]) -> Vec<String> {
+        let mut all: Vec<String> = nodes.iter().map(|(n, _)| (*n).to_string()).collect();
+        all.push("自动选择".to_string());
+        all.push("DIRECT".to_string());
+        all
+    }
+
+    fn shared_with_config(mut mutate: impl FnMut(&mut Config), controller_url: &str) -> Arc<AppShared> {
+        let mut cfg = Config::default();
+        cfg.controller_url = controller_url.to_string();
+        cfg.secret = "test-secret".to_string();
+        cfg.timeout_ms = 1000;
+        mutate(&mut cfg);
+        AppShared::new(cfg, PathBuf::from("unused.json"))
+    }
+
+    #[test]
+    fn auto_switch_switches_after_two_failures_and_shows_switched_status() {
+        let hk = "🇭🇰 香港 01";
+        let sg = "🇸🇬 新加坡 01";
+        let jp = "🇯🇵 日本 01";
+        let mock = SwitchMock::start(
+            hk,
+            &[(hk, "Trojan"), (sg, "Trojan"), (jp, "Trojan")],
+            &[(hk, None), (sg, Some(90)), (jp, Some(45))],
+        );
+        let shared = shared_with_config(|_| {}, &mock.base_url());
+        let mut state = WorkerState::default();
+
+        // 第 1 次失败：不切
+        let o1 = run_round_running(&shared, &mut state);
+        assert!(o1.reachable);
+        assert_eq!(o1.node_name, hk);
+        assert_eq!(o1.delay_ms, None);
+        let snap = shared.snapshot();
+        assert_eq!(snap.status, STATUS_MONITORING);
+        assert!(snap.auto_switch);
+        assert_eq!(state.monitor.fail_count(), 1);
+        assert!(mock.selects().is_empty());
+        assert_eq!(mock.current(), hk);
+
+        // 第 2 次失败：触发切换，排除当前 HK，选最低延迟 JP（45 < 90）
+        let o2 = run_round_running(&shared, &mut state);
+        assert!(o2.reachable);
+        assert_eq!(o2.node_name, jp);
+        assert_eq!(o2.delay_ms, Some(45));
+        let snap = shared.snapshot();
+        assert_eq!(snap.node_name, jp);
+        assert_eq!(snap.delay_ms, Some(45));
+        assert_eq!(snap.status, "已切到 🇯🇵 日本 01");
+        assert!(!snap.switching);
+        assert_eq!(mock.selects(), vec![jp.to_string()]);
+        assert_eq!(mock.current(), jp);
+        assert_eq!(state.monitor.fail_count(), 0);
+        assert_eq!(state.monitor.baseline(), Some(jp));
+
+        // 校验 PUT 请求：Bearer + JSON body
+        let put = mock
+            .server
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "PUT")
+            .expect("应发起 PUT 切换请求");
+        assert_eq!(put.target, "/proxies/%E8%8A%82%E7%82%B9%E9%80%89%E6%8B%A9");
+        assert_eq!(put.header("authorization"), Some("Bearer test-secret"));
+        let put_body: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+        assert_eq!(put_body, json!({ "name": jp }));
+
+        // 当前 HK 只做了 2 次监控测速（未进入候选测速）；候选 SG/JP 各测 1 次
+        assert_eq!(mock.delay_hits(hk), 2);
+        assert_eq!(mock.delay_hits(sg), 1);
+        assert_eq!(mock.delay_hits(jp), 1);
+
+        // 第 3 轮：新节点 JP 健康，「已切到 X」短暂保留
+        let o3 = run_round_running(&shared, &mut state);
+        assert_eq!(o3.node_name, jp);
+        assert_eq!(o3.delay_ms, Some(45));
+        assert_eq!(shared.snapshot().status, "已切到 🇯🇵 日本 01");
+        assert_eq!(mock.selects().len(), 1);
+
+        // 第 4 轮：短暂提示消失，回到「监控中」
+        let o4 = run_round_running(&shared, &mut state);
+        assert_eq!(o4.node_name, jp);
+        assert_eq!(shared.snapshot().status, STATUS_MONITORING);
+        assert_eq!(mock.selects().len(), 1, "健康轮不应再发起切换");
+    }
+
+    #[test]
+    fn auto_switch_pool_exhausted_keeps_node_and_retries_later() {
+        let hk = "🇭🇰 香港 01";
+        let sg = "🇸🇬 新加坡 01";
+        let jp = "🇯🇵 日本 01";
+        let mock = SwitchMock::start(
+            hk,
+            &[(hk, "Trojan"), (sg, "Trojan"), (jp, "Trojan")],
+            &[(hk, None), (sg, None), (jp, None)],
+        );
+        let shared = shared_with_config(|_| {}, &mock.base_url());
+        let mut state = WorkerState::default();
+
+        let _ = run_round_running(&shared, &mut state);
+        assert_eq!(state.monitor.fail_count(), 1);
+
+        // 第 2 次失败触发切换，但候选全挂：不切、保持当前节点、状态「候选池全部不可用」
+        let o2 = run_round_running(&shared, &mut state);
+        assert!(o2.reachable);
+        assert_eq!(o2.node_name, hk);
+        assert_eq!(o2.delay_ms, None);
+        let snap = shared.snapshot();
+        assert_eq!(snap.node_name, hk);
+        assert_eq!(snap.status, "候选池全部不可用");
+        assert!(mock.selects().is_empty());
+        assert_eq!(mock.current(), hk);
+        assert!(state.monitor.pool_exhausted());
+        assert_eq!(state.monitor.fail_count(), 0);
+
+        // 下一轮当前节点仍失败 1 次：状态维持「候选池全部不可用」，不切
+        let _ = run_round_running(&shared, &mut state);
+        assert_eq!(shared.snapshot().status, "候选池全部不可用");
+        assert!(mock.selects().is_empty());
+        assert_eq!(mock.current(), hk);
+
+        // 候选池恢复后，下一次达到阈值时重试并切到可用候选
+        mock.set_delay(sg, Some(66));
+        let o4 = run_round_running(&shared, &mut state);
+        assert_eq!(o4.node_name, sg);
+        assert_eq!(o4.delay_ms, Some(66));
+        let snap = shared.snapshot();
+        assert_eq!(snap.node_name, sg);
+        assert_eq!(snap.status, "已切到 🇸🇬 新加坡 01");
+        assert_eq!(mock.selects(), vec![sg.to_string()]);
+        assert_eq!(mock.current(), sg);
+        assert!(!state.monitor.pool_exhausted());
+    }
+
+    #[test]
+    fn auto_switch_off_shows_paused_and_never_switches() {
+        let hk = "🇭🇰 香港 01";
+        let sg = "🇸🇬 新加坡 01";
+        let jp = "🇯🇵 日本 01";
+        let mock = SwitchMock::start(
+            hk,
+            &[(hk, "Trojan"), (sg, "Trojan"), (jp, "Trojan")],
+            &[(hk, None), (sg, Some(90)), (jp, Some(45))],
+        );
+        let shared = shared_with_config(|cfg| cfg.auto_switch = false, &mock.base_url());
+        let mut state = WorkerState::default();
+
+        for _ in 0..3 {
+            let outcome = run_round_running(&shared, &mut state);
+            assert!(outcome.reachable);
+            assert_eq!(outcome.node_name, hk);
+            assert_eq!(outcome.delay_ms, None, "仍应测当前节点延迟用于显示");
+            let snap = shared.snapshot();
+            assert_eq!(snap.node_name, hk);
+            assert!(!snap.auto_switch);
+            assert_eq!(snap.status, "已暂停");
+            assert_eq!(state.monitor.fail_count(), 0);
+        }
+        assert!(mock.selects().is_empty(), "关闭自动切换后不应切换");
+        assert_eq!(mock.current(), hk);
+        // 只测了当前节点，没有测任何候选
+        assert_eq!(mock.delay_hits(hk), 3);
+        assert_eq!(mock.delay_hits(sg), 0);
+        assert_eq!(mock.delay_hits(jp), 0);
+    }
+
+    #[test]
+    fn auto_switch_off_non_concrete_node_shows_paused_without_delay_request() {
+        let server = routing_server("自动选择", None, MockReply::json(200, r#"{"delay": 1}"#));
+        let shared = shared_with_config(|cfg| cfg.auto_switch = false, &server.base_url());
+        let mut state = WorkerState::default();
+        let outcome = run_round_running(&shared, &mut state);
+        assert!(outcome.reachable);
+        assert_eq!(outcome.node_name, "自动选择");
+        assert_eq!(outcome.delay_ms, None);
+        let snap = shared.snapshot();
+        assert_eq!(snap.status, "已暂停");
+        assert!(!snap.auto_switch);
+        assert!(server.requests().iter().all(|r| !r.target.contains("/delay")));
+    }
+
+    #[test]
+    fn toggle_auto_switch_worker_flips_config_persists_and_updates_snapshot() {
+        let hk = "🇭🇰 香港 01";
+        let server = routing_server(hk, Some("Trojan"), MockReply::json(200, r#"{"delay": 55}"#));
+        let dir = std::env::temp_dir().join(format!("clash-hud-toggle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+
+        let mut cfg = Config::default();
+        cfg.controller_url = server.base_url();
+        cfg.secret = "test-secret".to_string();
+        cfg.timeout_ms = 1000;
+        cfg.interval_seconds = 30;
+        cfg.auto_switch = true;
+        let shared = AppShared::new(cfg, path.clone());
+        // 首次启动默认开启且快照与 config 同步
+        assert!(shared.snapshot().auto_switch);
+        assert!(shared.config.lock().unwrap().auto_switch);
+
+        let handle = spawn_with(shared.clone(), || true);
+        assert!(
+            wait_until(|| {
+                shared.snapshot().delay_ms == Some(55)
+                    && shared.snapshot().status == STATUS_MONITORING
+            }),
+            "首轮应探测成功并显示监控中"
+        );
+
+        // UI 发送目标值 false；worker 按 config 真实值取反并立即持久化
+        assert!(shared.send_command(Command::ToggleAutoSwitch(false)));
+        assert!(
+            wait_until(|| {
+                !shared.snapshot().auto_switch && shared.snapshot().status == "已暂停"
+            }),
+            "关闭后快照应为关且状态显示已暂停"
+        );
+        assert!(!shared.config.lock().unwrap().auto_switch);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["auto_switch"], json!(false));
+        // 重启后保持：从磁盘重新加载得到 false
+        let reloaded = crate::config::load_or_create(&path, crate::config::WindowPos::default());
+        assert!(!reloaded.config.auto_switch);
+
+        // 再次点击（UI 传 true）：worker 仍按当前 config 取反回 true 并持久化
+        assert!(shared.send_command(Command::ToggleAutoSwitch(true)));
+        assert!(
+            wait_until(|| {
+                shared.snapshot().auto_switch && shared.snapshot().status == STATUS_MONITORING
+            }),
+            "重新开启后快照应为开且状态回到监控中"
+        );
+        assert!(shared.config.lock().unwrap().auto_switch);
+        let saved2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved2["auto_switch"], json!(true));
+
+        shared.send_command(Command::Exit);
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clash_not_running_priority_beats_paused_and_engine_state() {
+        let mut cfg = Config::default();
+        cfg.auto_switch = false;
+        let shared = AppShared::new(cfg, PathBuf::from("unused.json"));
+        let mut state = WorkerState::default();
+        state.monitor.on_pool_unavailable();
+        state.monitor.on_switch_failed("模拟失败");
+        let outcome = run_round_with(&shared, &mut state, || false);
+        assert!(!outcome.reachable);
+        let snap = shared.snapshot();
+        assert_eq!(snap.status, STATUS_CLASH_NOT_RUNNING);
+        assert!(!snap.auto_switch);
+        assert_eq!(state.monitor.fail_count(), 0);
+        assert!(!state.monitor.pool_exhausted());
+        assert_eq!(state.monitor.notice_text(), None);
     }
 
     #[test]
