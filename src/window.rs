@@ -47,7 +47,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow,
@@ -636,7 +636,11 @@ struct WindowCtx {
     tracking_leave: bool,
     pressed: Option<Hit>,
     drag_offset: Option<(i32, i32)>,
-    tray_icon: HICON,
+    /// 缓存的三态托盘图标（Drop 时 DestroyIcon）。
+    tray_icons: tray::TrayIcons,
+    /// 已显示到托盘的三态与 tooltip，用于去重避免无意义的 Shell_NotifyIconW 调用。
+    tray_state: Option<tray::TrayState>,
+    tray_tip: String,
     activate_msg: u32,
     arrow_cursor: HCURSOR,
     hand_cursor: HCURSOR,
@@ -669,6 +673,33 @@ unsafe fn toggle_visibility(hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     } else {
         show_and_activate(hwnd);
+    }
+}
+
+/// 读当前快照，按三态切换托盘图标与 tooltip（状态/文字未变时跳过）。
+/// `initial = true` 走 `NIM_ADD`（启动初始化），否则走 `NIM_MODIFY`。
+unsafe fn sync_tray(ctx: &mut WindowCtx, hwnd: HWND, initial: bool) {
+    let snap = ctx.shared.snapshot();
+    let state = tray::tray_state_for(&snap);
+    let tip = tray::tooltip_for(&snap);
+    if !initial && ctx.tray_state == Some(state) && ctx.tray_tip == tip {
+        return;
+    }
+    let icon = ctx.tray_icons.for_state(state);
+    let ok = if initial {
+        tray::add_tray(hwnd, icon, WM_APP_TRAY, &tip)
+    } else {
+        tray::update_tray(hwnd, icon, &tip, WM_APP_TRAY)
+    };
+    if ok {
+        ctx.tray_state = Some(state);
+        ctx.tray_tip = tip;
+    } else {
+        log::warn(if initial {
+            "添加托盘图标失败"
+        } else {
+            "更新托盘图标失败"
+        });
     }
 }
 
@@ -976,6 +1007,8 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
 
             WM_APP_UPDATE => {
+                // 快照更新：同步托盘三态图标与 tooltip，再重绘窗口
+                sync_tray(ctx, hwnd, false);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
@@ -1066,7 +1099,9 @@ pub fn run(shared: Arc<AppShared>) -> windows::core::Result<()> {
             tracking_leave: false,
             pressed: None,
             drag_offset: None,
-            tray_icon: HICON(ptr::null_mut()),
+            tray_icons: tray::TrayIcons::create(),
+            tray_state: None,
+            tray_tip: String::new(),
             activate_msg,
             arrow_cursor: arrow,
             hand_cursor: hand,
@@ -1109,15 +1144,8 @@ pub fn run(shared: Arc<AppShared>) -> windows::core::Result<()> {
         }
         apply_round_region(hwnd, w, h, real_dpi);
 
-        // 托盘图标（占位：监控中绿色圆点）
-        let icon = tray::create_dot_icon(tray::COLOR_OK).unwrap_or(HICON(ptr::null_mut()));
-        {
-            let ctx = &mut *ctx_ptr;
-            ctx.tray_icon = icon;
-        }
-        if !tray::add_tray(hwnd, icon, WM_APP_TRAY, "clash-hud") {
-            log::warn("添加托盘图标失败");
-        }
+        // 托盘图标：按启动时快照选择三态图标与 tooltip
+        sync_tray(&mut *ctx_ptr, hwnd, true);
 
         shared.set_hwnd(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -1138,11 +1166,10 @@ pub fn run(shared: Arc<AppShared>) -> windows::core::Result<()> {
             tray::remove_tray(hwnd);
         }
 
-        // 回收上下文（WM_NCDESTROY 不再释放，避免消息处理过程中出现悬垂借用）
+        // 回收上下文（WM_NCDESTROY 不再释放，避免消息处理过程中出现悬垂借用）；
+        // TrayIcons 的 Drop 负责 DestroyIcon。
         let ctx = Box::from_raw(ctx_ptr);
-        if !ctx.tray_icon.0.is_null() {
-            let _ = DestroyIcon(ctx.tray_icon);
-        }
+        drop(ctx);
         Ok(())
     }
 }

@@ -526,6 +526,14 @@ where
     ));
     let running = is_running();
     let proxy = sysproxy::is_enabled();
+    // 走统一优先级：进程已退出/从未出现时仍应为「Clash 未运行」（高于端口不可用）
+    let status = monitor::resolve_status(&StatusInputs {
+        clash_running: running,
+        port_reachable: false,
+        pool_exhausted: false,
+        notice: None,
+        auto_switch: shared.snapshot().auto_switch,
+    });
     shared.update_snapshot(|s| {
         s.clash_running = running;
         s.port_reachable = false;
@@ -533,7 +541,7 @@ where
         s.delay_ms = None;
         s.switching = false;
         s.system_proxy = proxy;
-        s.status = STATUS_OPEN_CONTROLLER.to_string();
+        s.status = status;
     });
     StartOutcome::Timeout
 }
@@ -1434,6 +1442,30 @@ mod tests {
         let snap = shared.snapshot();
         assert!(snap.clash_running);
         assert_eq!(snap.status, STATUS_OPEN_CONTROLLER);
+        assert!(!snap.port_reachable);
+        assert_eq!(snap.node_name, "--");
+        assert_eq!(snap.delay_ms, None);
+    }
+
+    #[test]
+    fn start_clash_wait_timeout_without_process_reports_clash_not_running() {
+        let shared = AppShared::new(Config::default(), PathBuf::from("unused.json"));
+        let outcome = start_clash_and_wait_with(
+            &shared,
+            "clash-verge.exe",
+            |_path| Ok(()),
+            || false,
+            |_cfg| false,
+            |_| {},
+            || None,
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+        );
+        assert_eq!(outcome, StartOutcome::Timeout);
+        let snap = shared.snapshot();
+        assert!(!snap.clash_running);
+        // 优先级：Clash 未运行 > 外部控制端口不可用
+        assert_eq!(snap.status, STATUS_CLASH_NOT_RUNNING);
         assert!(!snap.port_reachable);
         assert_eq!(snap.node_name, "--");
         assert_eq!(snap.delay_ms, None);
