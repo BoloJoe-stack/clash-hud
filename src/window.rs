@@ -34,6 +34,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, InvalidateRect, ScreenToClient,
     SetWindowRgn, HBRUSH, HGDIOBJ, PAINTSTRUCT,
@@ -47,20 +51,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
-    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HCURSOR, HICON, HTCLIENT, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, MF_SEPARATOR, MF_STRING, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WNDCLASSEXW, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, CS_HREDRAW, CS_VREDRAW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
+    CREATESTRUCTW, GWLP_USERDATA, HCURSOR, HICON,
+    HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    MF_SEPARATOR, MF_STRING, MSG, SPI_GETWORKAREA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSEXW,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WS_EX_TOPMOST, WS_POPUP, CS_HREDRAW, CS_VREDRAW,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, ICON_BIG, ICON_SMALL,
+    IsIconic, SendMessageW, SW_MINIMIZE, SW_RESTORE,
+    WM_SETICON, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 /// `WM_MOUSELEAVE`（windows crate 归在 Win32_UI_Controls 里，这里直接取常量值 0x02A3）。
@@ -103,8 +115,9 @@ impl RectF {
 }
 
 const CLOSE_RECT: RectF = RectF::new(224.0, 6.0, 248.0, 30.0);
-const NODE_TEXT_RECT: RectF = RectF::new(14.0, 8.0, 152.0, 32.0);
-const DELAY_TEXT_RECT: RectF = RectF::new(158.0, 8.0, 222.0, 32.0);
+const MIN_RECT: RectF = RectF::new(198.0, 6.0, 222.0, 30.0);
+const NODE_TEXT_RECT: RectF = RectF::new(14.0, 8.0, 144.0, 32.0);
+const DELAY_TEXT_RECT: RectF = RectF::new(148.0, 8.0, 194.0, 32.0);
 const AUTO_BTN_RECT: RectF = RectF::new(14.0, 39.0, 92.0, 60.0);
 const PROXY_BTN_RECT: RectF = RectF::new(102.0, 39.0, 180.0, 60.0);
 const CLASH_BTN_RECT: RectF = RectF::new(190.0, 39.0, 246.0, 60.0);
@@ -115,6 +128,7 @@ const STATUS_TEXT_RECT: RectF = RectF::new(14.0, 68.0, 246.0, 86.0);
 pub enum Hit {
     None,
     Close,
+    Minimize,
     AutoSwitch,
     ProxySwitch,
     ClashSwitch,
@@ -124,6 +138,8 @@ pub enum Hit {
 pub fn hit_test(x: f32, y: f32) -> Hit {
     if CLOSE_RECT.contains(x, y) {
         Hit::Close
+    } else if MIN_RECT.contains(x, y) {
+        Hit::Minimize
     } else if AUTO_BTN_RECT.contains(x, y) {
         Hit::AutoSwitch
     } else if PROXY_BTN_RECT.contains(x, y) {
@@ -138,7 +154,7 @@ pub fn hit_test(x: f32, y: f32) -> Hit {
 fn hit_enabled(hit: Hit, snap: &Snapshot) -> bool {
     match hit {
         Hit::None => false,
-        Hit::Close | Hit::ClashSwitch => true,
+        Hit::Close | Hit::Minimize | Hit::ClashSwitch => true,
         Hit::AutoSwitch => snap.auto_switch_enabled(),
         Hit::ProxySwitch => snap.system_proxy_enabled(),
     }
@@ -195,12 +211,31 @@ unsafe fn sanitize_pos(saved: WindowPos, w: i32, h: i32, dpi: u32) -> WindowPos 
     }
 }
 
-unsafe fn apply_round_region(hwnd: HWND, w: i32, h: i32, dpi: u32) {
-    let radius = scale_dip(CORNER_RADIUS_DIP, dpi).max(1);
-    let hrgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
-    if !hrgn.0.is_null() {
-        if SetWindowRgn(hwnd, Some(hrgn), true) == 0 {
-            let _ = DeleteObject(HGDIOBJ(hrgn.0));
+/// 圆角：优先用 DWM 抗锯齿圆角（Win11）；失败时退回 1-bit 窗口区域兜底。
+unsafe fn apply_round_corners(hwnd: HWND, w: i32, h: i32, dpi: u32) {
+    let pref = DWMWCP_ROUND;
+    let corner_ok = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &pref as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
+        size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    )
+    .is_ok();
+    // 去掉无边框窗口的 1px 描边（DWMWA_COLOR_NONE）。
+    let border_none: u32 = DWMWA_COLOR_NONE;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border_none as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    if !corner_ok {
+        let radius = scale_dip(CORNER_RADIUS_DIP, dpi).max(1);
+        let hrgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+        if !hrgn.0.is_null() {
+            if SetWindowRgn(hwnd, Some(hrgn), true) == 0 {
+                let _ = DeleteObject(HGDIOBJ(hrgn.0));
+            }
         }
     }
 }
@@ -370,6 +405,24 @@ impl Renderer {
                 &DELAY_TEXT_RECT,
                 delay_color,
             );
+
+            // 右上角最小化 —
+            let min_hover = hover == Some(Hit::Minimize);
+            if min_hover {
+                fill_round(rt, &MIN_RECT, 6.0, col(241, 243, 245));
+            }
+            let mx = (MIN_RECT.left + MIN_RECT.right) / 2.0;
+            let my = (MIN_RECT.top + MIN_RECT.bottom) / 2.0;
+            let min_color = if min_hover { col(31, 35, 40) } else { col(140, 149, 159) };
+            if let Ok(brush) = rt.CreateSolidColorBrush(&min_color, None) {
+                let _ = rt.DrawLine(
+                    Vector2 { X: mx - 4.2, Y: my },
+                    Vector2 { X: mx + 4.2, Y: my },
+                    &brush,
+                    1.5,
+                    None::<&ID2D1StrokeStyle>,
+                );
+            }
 
             // 右上角关闭 ×
             let close_hover = hover == Some(Hit::Close);
@@ -654,7 +707,11 @@ impl WindowCtx {
 }
 
 unsafe fn show_and_activate(hwnd: HWND) {
-    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+    if IsIconic(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+    }
     let _ = SetWindowPos(
         hwnd,
         Some(HWND_TOPMOST),
@@ -669,7 +726,8 @@ unsafe fn show_and_activate(hwnd: HWND) {
 }
 
 unsafe fn toggle_visibility(hwnd: HWND) {
-    if IsWindowVisible(hwnd).as_bool() {
+    let visible = IsWindowVisible(hwnd).as_bool();
+    if visible && !IsIconic(hwnd).as_bool() {
         let _ = ShowWindow(hwnd, SW_HIDE);
     } else {
         show_and_activate(hwnd);
@@ -704,12 +762,15 @@ unsafe fn sync_tray(ctx: &mut WindowCtx, hwnd: HWND, initial: bool) {
 }
 
 unsafe fn save_state(ctx: &WindowCtx, hwnd: HWND) {
-    let mut rect = RECT::default();
-    if GetWindowRect(hwnd, &mut rect).is_ok() {
-        ctx.shared.set_window_pos(WindowPos {
-            x: rect.left,
-            y: rect.top,
-        });
+    // 最小化时 GetWindowRect 返回 -32000 占位坐标，不能把占位值写进配置
+    if !IsIconic(hwnd).as_bool() {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            ctx.shared.set_window_pos(WindowPos {
+                x: rect.left,
+                y: rect.top,
+            });
+        }
     }
     ctx.shared.set_auto_switch(ctx.shared.snapshot().auto_switch);
     if let Err(err) = ctx.shared.save_config() {
@@ -759,6 +820,10 @@ unsafe fn handle_click(ctx: &mut WindowCtx, hwnd: HWND, hit: Hit) {
         Hit::Close => {
             // 只隐藏到托盘，不退出进程
             let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        Hit::Minimize => {
+            // 最小化到任务栏（任务栏按钮可点开还原）
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
         Hit::AutoSwitch => {
             let snap = ctx.shared.snapshot();
@@ -870,7 +935,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         h,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    apply_round_region(hwnd, w, h, ctx.dpi);
+                    apply_round_corners(hwnd, w, h, ctx.dpi);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
@@ -1109,10 +1174,10 @@ pub fn run(shared: Arc<AppShared>) -> windows::core::Result<()> {
         let ctx_ptr = Box::into_raw(ctx);
 
         let hwnd = match CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_APPWINDOW,
             class_name,
             w!("clash-hud"),
-            WS_POPUP,
+            WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
             pos.x,
             pos.y,
             w0,
@@ -1142,7 +1207,21 @@ pub fn run(shared: Arc<AppShared>) -> windows::core::Result<()> {
                 renderer.set_dpi(real_dpi);
             }
         }
-        apply_round_region(hwnd, w, h, real_dpi);
+        apply_round_corners(hwnd, w, h, real_dpi);
+        // 任务栏 / Alt-Tab 图标：复用托盘图标（绿色对勾）
+        let win_icon = (*ctx_ptr).tray_icons.for_state(tray::TrayState::Ok);
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(win_icon.0 as isize)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(win_icon.0 as isize)),
+        );
 
         // 托盘图标：按启动时快照选择三态图标与 tooltip
         sync_tray(&mut *ctx_ptr, hwnd, true);
@@ -1182,6 +1261,8 @@ mod tests {
     fn hit_test_layout_regions() {
         // 关闭 ×
         assert_eq!(hit_test(236.0, 18.0), Hit::Close);
+        // 最小化 —
+        assert_eq!(hit_test(210.0, 18.0), Hit::Minimize);
         // 三个开关
         assert_eq!(hit_test(50.0, 50.0), Hit::AutoSwitch);
         assert_eq!(hit_test(140.0, 50.0), Hit::ProxySwitch);
@@ -1200,6 +1281,10 @@ mod tests {
         assert!(CLASH_BTN_RECT.right <= LOGICAL_W);
         assert!(STATUS_TEXT_RECT.bottom <= LOGICAL_H);
         assert!(CLOSE_RECT.right <= LOGICAL_W);
+        assert!(MIN_RECT.right <= LOGICAL_W);
+        assert!(MIN_RECT.right < CLOSE_RECT.left);
+        assert!(DELAY_TEXT_RECT.right <= MIN_RECT.left);
+        assert!(NODE_TEXT_RECT.right < DELAY_TEXT_RECT.left);
         // 开关互不重叠
         assert!(AUTO_BTN_RECT.right < PROXY_BTN_RECT.left);
         assert!(PROXY_BTN_RECT.right < CLASH_BTN_RECT.left);
@@ -1220,6 +1305,7 @@ mod tests {
         assert!(hit_enabled(Hit::ProxySwitch, &snap));
         assert!(hit_enabled(Hit::ClashSwitch, &snap));
         assert!(hit_enabled(Hit::Close, &snap));
+        assert!(hit_enabled(Hit::Minimize, &snap));
         assert!(!hit_enabled(Hit::None, &snap));
 
         snap.clash_running = false;
@@ -1227,5 +1313,6 @@ mod tests {
         assert!(!hit_enabled(Hit::ProxySwitch, &snap));
         assert!(hit_enabled(Hit::ClashSwitch, &snap));
         assert!(hit_enabled(Hit::Close, &snap));
+        assert!(hit_enabled(Hit::Minimize, &snap));
     }
 }
