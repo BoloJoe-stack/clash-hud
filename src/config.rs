@@ -15,13 +15,14 @@ pub const DATA_DIR_NAME: &str = "clash-hud";
 pub const CONFIG_FILE_NAME: &str = "config.json";
 
 /// 已知字段清单：不在其中的键视为「未知字段」原样保留。
-pub const KNOWN_KEYS: [&str; 12] = [
+pub const KNOWN_KEYS: [&str; 13] = [
     "controller_url",
     "secret",
     "group",
     "interval_seconds",
     "timeout_ms",
     "fail_threshold",
+    "fail_window",
     "test_url",
     "regions",
     "proxy_port",
@@ -45,6 +46,9 @@ pub struct Config {
     pub interval_seconds: u32,
     pub timeout_ms: u32,
     pub fail_threshold: u32,
+    /// 失败计数的滑动窗口（最近多少轮）：窗口内失败次数达到 `fail_threshold` 即切换。
+    /// 小于 `fail_threshold` 时按 `fail_threshold` 处理（退化为连续失败）。
+    pub fail_window: u32,
     pub test_url: String,
     pub regions: Vec<String>,
     pub proxy_port: u16,
@@ -64,6 +68,7 @@ impl Default for Config {
             interval_seconds: 30,
             timeout_ms: 5000,
             fail_threshold: 2,
+            fail_window: 3,
             test_url: "http://cp.cloudflare.com/generate_204".to_string(),
             regions: vec![
                 "HK".to_string(),
@@ -227,6 +232,7 @@ impl Config {
         map.insert("interval_seconds".into(), Value::from(self.interval_seconds));
         map.insert("timeout_ms".into(), Value::from(self.timeout_ms));
         map.insert("fail_threshold".into(), Value::from(self.fail_threshold));
+        map.insert("fail_window".into(), Value::from(self.fail_window));
         map.insert("test_url".into(), Value::String(self.test_url.clone()));
         map.insert(
             "regions".into(),
@@ -257,6 +263,7 @@ fn merge_object(obj: &Map<String, Value>, fallback_pos: WindowPos, warnings: &mu
     cfg.interval_seconds = take_uint(obj, "interval_seconds", cfg.interval_seconds, 1, u32::MAX, warnings, &mut changed);
     cfg.timeout_ms = take_uint(obj, "timeout_ms", cfg.timeout_ms, 1, u32::MAX, warnings, &mut changed);
     cfg.fail_threshold = take_uint(obj, "fail_threshold", cfg.fail_threshold, 1, u32::MAX, warnings, &mut changed);
+    cfg.fail_window = take_uint(obj, "fail_window", cfg.fail_window, 1, u32::MAX, warnings, &mut changed);
     cfg.test_url = take_string(obj, "test_url", &cfg.test_url, warnings, &mut changed);
     cfg.regions = take_regions(obj, &cfg.regions, warnings, &mut changed);
     cfg.proxy_port = take_uint(obj, "proxy_port", cfg.proxy_port as u32, 1, u16::MAX as u32, warnings, &mut changed) as u16;
@@ -439,6 +446,7 @@ mod tests {
         assert_eq!(cfg.interval_seconds, 30);
         assert_eq!(cfg.timeout_ms, 5000);
         assert_eq!(cfg.fail_threshold, 2);
+        assert_eq!(cfg.fail_window, 3);
         assert_eq!(cfg.test_url, "http://cp.cloudflare.com/generate_204");
         assert_eq!(cfg.regions, vec!["HK", "SG", "TW", "JP", "US", "KR"]);
         assert_eq!(cfg.proxy_port, 7897);
@@ -503,6 +511,7 @@ mod tests {
         assert_eq!(cfg.group, "节点选择");
         assert_eq!(cfg.timeout_ms, 5000);
         assert_eq!(cfg.fail_threshold, 2);
+        assert_eq!(cfg.fail_window, 3);
         assert_eq!(cfg.test_url, "http://cp.cloudflare.com/generate_204");
         assert_eq!(cfg.proxy_port, 7897);
         assert_eq!(cfg.clash_exe_path, r"D:\clash-verge\Clash Verge\clash-verge.exe");

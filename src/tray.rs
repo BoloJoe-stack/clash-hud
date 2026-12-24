@@ -10,7 +10,6 @@
 
 use crate::app::Snapshot;
 use crate::monitor;
-use crate::worker;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
@@ -44,20 +43,15 @@ pub enum TrayState {
 
 /// 按 SPEC/回传口径把快照收敛为托盘三态：
 /// - `!clash_running` 或 `!port_reachable` → [`TrayState::Off`]（最高优先级）；
-/// - `switching` 或状态为「已切到 …」「切换失败：…」「候选池全部不可用」或开关错误文案 → [`TrayState::Warn`]；
+/// - `switching` 或状态文字不是「监控中」「已暂停」（节点异常、正在切换、已切到 …、切换失败、
+///   候选池全部不可用、非具体节点提示、开关错误文案）→ [`TrayState::Warn`]；
 /// - 其余（监控中 / 已暂停）→ [`TrayState::Ok`]（「已暂停」按 05 回传建议沿用正常色）。
 pub fn tray_state_for(snap: &Snapshot) -> TrayState {
     if !snap.clash_running || !snap.port_reachable {
         return TrayState::Off;
     }
-    if snap.switching
-        || snap.status.starts_with(monitor::STATUS_SWITCHED_PREFIX)
-        || snap.status.starts_with(monitor::STATUS_SWITCH_FAILED_PREFIX)
-        || snap.status == monitor::STATUS_POOL_UNAVAILABLE
-        || snap.status.starts_with(worker::STATUS_PROXY_ERROR_PREFIX)
-        || snap.status.starts_with(worker::STATUS_CLASH_START_ERROR_PREFIX)
-        || snap.status.starts_with(worker::STATUS_CLASH_STOP_ERROR_PREFIX)
-    {
+    let status = snap.status.trim();
+    if snap.switching || (status != monitor::STATUS_MONITORING && status != monitor::STATUS_PAUSED) {
         TrayState::Warn
     } else {
         TrayState::Ok
@@ -365,6 +359,7 @@ pub fn remove_tray(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker;
 
     fn snap_ok(status: &str) -> Snapshot {
         Snapshot {
@@ -409,6 +404,10 @@ mod tests {
             "已切到 🇯🇵 日本 01".to_string(),
             format!("{}{}", monitor::STATUS_SWITCH_FAILED_PREFIX, "PUT 500"),
             monitor::STATUS_POOL_UNAVAILABLE.to_string(),
+            "节点异常（1/2）".to_string(),
+            worker::STATUS_SWITCHING.to_string(),
+            monitor::STATUS_DIRECT.to_string(),
+            "当前为「自动选择」，不参与自动切换".to_string(),
             format!("{}{}", worker::STATUS_PROXY_ERROR_PREFIX, "拒绝访问"),
             format!("{}{}", worker::STATUS_CLASH_START_ERROR_PREFIX, "找不到可执行文件"),
             format!("{}{}", worker::STATUS_CLASH_STOP_ERROR_PREFIX, "OpenProcess 失败"),

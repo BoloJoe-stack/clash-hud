@@ -11,7 +11,7 @@
 
 use crate::config::Config;
 use crate::mihomo::{self, MihomoClient};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -21,7 +21,15 @@ pub const STATUS_MONITORING: &str = "监控中";
 /// 自动切换关闭（可达）时的状态文字。
 pub const STATUS_PAUSED: &str = "已暂停";
 /// 触发切换但候选池没有任何可用节点时的状态文字。
-pub const STATUS_POOL_UNAVAILABLE: &str = "候选池全部不可用";
+pub const STATUS_POOL_UNAVAILABLE: &str = "当前节点不可用，候选池全部不可用";
+/// 当前选中 DIRECT（流量未走代理）时的状态文字。
+pub const STATUS_DIRECT: &str = "当前为直连（未使用代理）";
+/// 当前选中子组等非具体节点时的状态文字前缀（后接节点名）。
+pub const STATUS_NON_CONCRETE_PREFIX: &str = "当前为「";
+/// 非具体节点状态文字后缀。
+pub const STATUS_NON_CONCRETE_SUFFIX: &str = "」，不参与自动切换";
+/// 延迟测试出现失败但尚未达到切换阈值时的状态文字前缀（后接 `失败次数/阈值）`）。
+pub const STATUS_DEGRADED_PREFIX: &str = "节点异常（";
 /// 切换成功后的短暂状态前缀（后接目标节点名）。
 pub const STATUS_SWITCHED_PREFIX: &str = "已切到 ";
 /// 切换失败（PUT 报错 / 读取候选失败）时的短暂状态前缀。
@@ -35,6 +43,29 @@ pub const STATUS_OPEN_CONTROLLER: &str = "请在 Clash Verge 打开外部控制�
 pub const NOTICE_ROUNDS: u8 = 2;
 /// 并发测候选池延迟的默认工作线程上限（有界并发）。
 pub const DEFAULT_SWITCH_WORKERS: usize = 8;
+
+/// 非具体节点（子组 / DIRECT 等）的状态文字：DIRECT 明确提示未走代理，其余说明不参与自动切换。
+pub fn non_concrete_status(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("DIRECT") {
+        STATUS_DIRECT.to_string()
+    } else {
+        format!("{STATUS_NON_CONCRETE_PREFIX}{trimmed}{STATUS_NON_CONCRETE_SUFFIX}")
+    }
+}
+
+/// 当前节点已有失败但未达切换阈值时的降级信息（窗口内失败次数 / 阈值）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DegradedStatus {
+    pub count: u32,
+    pub threshold: u32,
+}
+
+impl DegradedStatus {
+    pub fn text(&self) -> String {
+        format!("{STATUS_DEGRADED_PREFIX}{}/{}）", self.count, self.threshold)
+    }
+}
 
 /// 组内成员（名字 + mihomo `type` 类型）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,8 +321,10 @@ pub struct StepInput<'a> {
     pub current: Option<&'a str>,
     /// 当前节点本轮延迟测试是否成功。
     pub delay_ok: bool,
-    /// 连续失败阈值（配置值，至少 1）。
+    /// 失败阈值（配置值，至少 1）：窗口内失败次数达到该值即触发切换。
     pub fail_threshold: u32,
+    /// 失败计数的滑动窗口（最近多少轮，至少 1；小于阈值时按阈值处理）。
+    pub fail_window: u32,
 }
 
 /// 状态机单轮决策。
@@ -301,11 +334,11 @@ pub enum StepDecision {
     Skip,
     /// 自动切换关闭：不判定、不切。
     Paused,
-    /// 测速成功，失败计数清零。
+    /// 本轮测速成功，且最近窗口内没有任何失败。
     Healthy,
-    /// 测速失败但未达阈值。
+    /// 最近窗口内有失败但未达阈值（含本轮成功但窗口内仍有旧失败的情况）。
     Failing { count: u32, threshold: u32 },
-    /// 连续失败达到阈值，应进入候选池测速与切换流程。
+    /// 最近窗口内失败次数达到阈值，应进入候选池测速与切换流程。
     TriggerSwitch,
 }
 
@@ -314,8 +347,12 @@ pub enum StepDecision {
 pub struct MonitorState {
     /// 当前监控基准节点（上一轮认到的当前节点；外部手动切换时更新）。
     baseline: Option<String>,
-    /// 连续失败计数。
-    fail_count: u32,
+    /// 最近若干轮的结果（true＝失败），长度不超过 `window`。
+    recent: VecDeque<bool>,
+    /// 最近一次生效的滑动窗口长度。
+    window: u32,
+    /// 最近一次生效的失败阈值。
+    threshold: u32,
     /// 是否处于「候选池全部不可用」状态（恢复/切换成功/关闭开关后清除）。
     pool_exhausted: bool,
     /// 短暂提示文字（「已切到 X」/「切换失败：…」）。
@@ -329,8 +366,14 @@ impl MonitorState {
         self.baseline.as_deref()
     }
 
+    /// 最近窗口内的失败次数。
     pub fn fail_count(&self) -> u32 {
-        self.fail_count
+        self.recent.iter().filter(|failed| **failed).count() as u32
+    }
+
+    /// 最近一次生效的滑动窗口长度。
+    pub fn fail_window(&self) -> u32 {
+        self.window
     }
 
     pub fn pool_exhausted(&self) -> bool {
@@ -339,6 +382,21 @@ impl MonitorState {
 
     pub fn notice_text(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+
+    /// 当前降级信息：窗口内有失败但未达阈值时返回 `Some`。
+    pub fn degraded(&self) -> Option<DegradedStatus> {
+        let count = self.fail_count();
+        let threshold = self.threshold.max(1);
+        if count > 0 && count < threshold {
+            Some(DegradedStatus { count, threshold })
+        } else {
+            None
+        }
+    }
+
+    fn clear_history(&mut self) {
+        self.recent.clear();
     }
 
     fn set_notice(&mut self, text: String) {
@@ -361,31 +419,31 @@ impl MonitorState {
         }
     }
 
-    /// 切换成功：以新节点为基准，计数清零，显示「已切到 X」短暂提示。
+    /// 切换成功：以新节点为基准，历史清零，显示「已切到 X」短暂提示。
     pub fn on_switched(&mut self, node: &str) {
         self.baseline = Some(node.to_string());
-        self.fail_count = 0;
+        self.clear_history();
         self.pool_exhausted = false;
         self.set_notice(format!("{STATUS_SWITCHED_PREFIX}{node}"));
     }
 
-    /// 候选池全部不可用：不切换，计数清零，状态置「候选池全部不可用」。
+    /// 候选池全部不可用：不切换，历史清零，状态置「候选池全部不可用」。
     pub fn on_pool_unavailable(&mut self) {
-        self.fail_count = 0;
+        self.clear_history();
         self.pool_exhausted = true;
         self.clear_notice();
     }
 
     /// 切换动作失败（PUT 报错 / 读取候选失败）：显示短暂「切换失败：…」提示。
     pub fn on_switch_failed(&mut self, reason: &str) {
-        self.fail_count = 0;
+        self.clear_history();
         self.pool_exhausted = false;
         self.set_notice(format!("{STATUS_SWITCH_FAILED_PREFIX}{reason}"));
     }
 
     /// 清除计数与短暂提示（开关切换后立刻按新状态显示）。
     pub fn reset_transient(&mut self) {
-        self.fail_count = 0;
+        self.clear_history();
         self.pool_exhausted = false;
         self.clear_notice();
     }
@@ -398,7 +456,7 @@ impl MonitorState {
     /// 执行一轮状态迁移并给出决策。
     ///
     /// 顺序：短暂提示按轮衰减 → 非具体节点清零跳过 → 基准变化（外部手动切换）重认基准并清零 →
-    /// 自动切换关清零暂停 → 成功/失败计数。
+    /// 自动切换关清零暂停 → 记录本轮结果到滑动窗口并判定。
     pub fn step(&mut self, input: &StepInput<'_>) -> StepDecision {
         self.tick_notice();
 
@@ -408,7 +466,7 @@ impl MonitorState {
             .filter(|s| !s.is_empty())
         else {
             self.baseline = None;
-            self.fail_count = 0;
+            self.clear_history();
             self.pool_exhausted = false;
             self.clear_notice();
             return StepDecision::Skip;
@@ -417,33 +475,36 @@ impl MonitorState {
         if self.baseline.as_deref() != Some(node) {
             // 首次或外部手动切换：以当前节点为新基准，清零失败计数与旧提示（不回切）
             self.baseline = Some(node.to_string());
-            self.fail_count = 0;
+            self.clear_history();
             self.pool_exhausted = false;
             self.clear_notice();
         }
 
         if !input.auto_switch {
-            self.fail_count = 0;
+            self.clear_history();
             self.pool_exhausted = false;
             self.clear_notice();
             return StepDecision::Paused;
         }
 
-        if input.delay_ok {
-            self.fail_count = 0;
+        let threshold = input.fail_threshold.max(1);
+        let window = input.fail_window.max(threshold).max(1) as usize;
+        self.window = window as u32;
+        self.threshold = threshold;
+
+        self.recent.push_back(!input.delay_ok);
+        while self.recent.len() > window {
+            self.recent.pop_front();
+        }
+
+        let count = self.fail_count();
+        if count == 0 {
             self.pool_exhausted = false;
             StepDecision::Healthy
+        } else if count >= threshold {
+            StepDecision::TriggerSwitch
         } else {
-            self.fail_count = self.fail_count.saturating_add(1);
-            let threshold = input.fail_threshold.max(1);
-            if self.fail_count >= threshold {
-                StepDecision::TriggerSwitch
-            } else {
-                StepDecision::Failing {
-                    count: self.fail_count,
-                    threshold,
-                }
-            }
+            StepDecision::Failing { count, threshold }
         }
     }
 }
@@ -581,12 +642,16 @@ pub struct StatusInputs<'a> {
     pub pool_exhausted: bool,
     /// 短暂提示文字（「已切到 X」/「切换失败：…」），由调用方保证只在短暂窗口内传入。
     pub notice: Option<&'a str>,
+    /// 当前节点已有失败但未达切换阈值时的降级信息。
+    pub degraded: Option<DegradedStatus>,
+    /// 当前选中的非具体节点名（子组 / DIRECT）；具体节点或无数据传 `None`。
+    pub non_concrete: Option<&'a str>,
     pub auto_switch: bool,
 }
 
 /// 状态文字优先级（唯一入口）：
 /// Clash 未运行 > 外部控制端口不可用 > 候选池全部不可用 > 短暂提示（已切到 X / 切换失败）>
-/// 监控中 / 已暂停。
+/// 已暂停（自动切换关闭）> 节点异常（count/threshold）> 非具体节点提示 > 监控中。
 pub fn resolve_status(inputs: &StatusInputs<'_>) -> String {
     if !inputs.clash_running {
         return STATUS_CLASH_NOT_RUNNING.to_string();
@@ -600,11 +665,16 @@ pub fn resolve_status(inputs: &StatusInputs<'_>) -> String {
     if let Some(notice) = inputs.notice {
         return notice.to_string();
     }
-    if inputs.auto_switch {
-        STATUS_MONITORING.to_string()
-    } else {
-        STATUS_PAUSED.to_string()
+    if !inputs.auto_switch {
+        return STATUS_PAUSED.to_string();
     }
+    if let Some(degraded) = inputs.degraded {
+        return degraded.text();
+    }
+    if let Some(name) = inputs.non_concrete {
+        return non_concrete_status(name);
+    }
+    STATUS_MONITORING.to_string()
 }
 
 #[cfg(test)]
@@ -743,12 +813,27 @@ mod tests {
         }
     }
 
+    /// 默认滑动窗口：与配置默认值一致（阈值 2、窗口 3）。
+    const DEFAULT_WINDOW: u32 = 3;
+
     /// 模拟 worker 的一轮：测当前节点（若为具体节点）→ step → 必要时 run_switch 并回写状态机。
     fn engine_round(
         controller: &FakeController,
         state: &mut MonitorState,
         auto_switch: bool,
         threshold: u32,
+        concrete: bool,
+        regions: &[String],
+    ) -> (StepDecision, Option<SwitchReport>) {
+        engine_round_window(controller, state, auto_switch, threshold, DEFAULT_WINDOW, concrete, regions)
+    }
+
+    fn engine_round_window(
+        controller: &FakeController,
+        state: &mut MonitorState,
+        auto_switch: bool,
+        threshold: u32,
+        window: u32,
         concrete: bool,
         regions: &[String],
     ) -> (StepDecision, Option<SwitchReport>) {
@@ -763,6 +848,7 @@ mod tests {
             current: current_opt,
             delay_ok,
             fail_threshold: threshold,
+            fail_window: window,
         });
         let switch = if decision == StepDecision::TriggerSwitch {
             let report = run_switch(controller, regions, 4);
@@ -855,15 +941,17 @@ mod tests {
             port_reachable: true,
             pool_exhausted: state.pool_exhausted(),
             notice: state.notice_text(),
+            degraded: state.degraded(),
+            non_concrete: None,
             auto_switch: true,
         });
         assert_eq!(status, "已切到 🇯🇵 日本 01");
     }
 
-    // ---- 2) 成功清零 ----
+    // ---- 2) 滑动窗口：一次成功不清零，旧失败滑出窗口后才恢复 ----
 
     #[test]
-    fn success_resets_fail_count() {
+    fn success_keeps_recent_failure_in_window_until_it_slides_out() {
         let hk = "🇭🇰 香港 01";
         let ctrl = FakeController::with_delays(
             hk,
@@ -878,20 +966,95 @@ mod tests {
         let mut state = MonitorState::default();
         let regions = default_regions();
 
+        // 第 1 轮失败：窗口内 1 次失败，显示降级但不切换
         let (d1, _) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
         assert_eq!(d1, StepDecision::Failing { count: 1, threshold: 2 });
         assert_eq!(state.fail_count(), 1);
+        assert_eq!(state.degraded(), Some(DegradedStatus { count: 1, threshold: 2 }));
 
+        // 第 2、3 轮成功：旧失败仍在最近 3 轮窗口内 → 仍是 Failing(1)，不切换
         ctrl.set_delay(hk, ok(55));
         let (d2, _) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
-        assert_eq!(d2, StepDecision::Healthy);
-        assert_eq!(state.fail_count(), 0);
+        assert_eq!(d2, StepDecision::Failing { count: 1, threshold: 2 });
+        assert_eq!(state.fail_count(), 1);
         assert!(ctrl.selects().is_empty());
+        let (d3, _) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
+        assert_eq!(d3, StepDecision::Failing { count: 1, threshold: 2 });
+
+        // 第 4 轮成功：窗口变为 [s, s, s]，失败滑出 → 恢复 Healthy
+        let (d4, _) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
+        assert_eq!(d4, StepDecision::Healthy);
+        assert_eq!(state.fail_count(), 0);
+        assert_eq!(state.degraded(), None);
 
         // 再次失败 1 次只是计数 1，不应立即切
         ctrl.set_delay(hk, err());
-        let (d3, _) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
-        assert_eq!(d3, StepDecision::Failing { count: 1, threshold: 2 });
+        let (d5, _) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
+        assert_eq!(d5, StepDecision::Failing { count: 1, threshold: 2 });
+        assert!(ctrl.selects().is_empty());
+        assert_eq!(ctrl.current_node(), hk);
+    }
+
+    // ---- 2b) 抖动节点：失败夹着成功也要触发切换（旧「连续 2 次」会永远不切） ----
+
+    #[test]
+    fn flapping_fail_success_fail_triggers_switch_within_window() {
+        let hk = "🇭🇰 香港 01";
+        let jp = "🇯🇵 日本 01";
+        let ctrl = FakeController::with_delays(
+            hk,
+            sample_members(),
+            &[(hk, err()), ("🇸🇬 新加坡 01", ok(80)), (jp, ok(40)), ("🇹🇼 台湾 01", ok(120))],
+        );
+        let mut state = MonitorState::default();
+        let regions = default_regions();
+
+        // 第 1 轮失败
+        let (d1, sw1) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
+        assert_eq!(d1, StepDecision::Failing { count: 1, threshold: 2 });
+        assert!(sw1.is_none());
+
+        // 第 2 轮成功（节点抖动恢复）
+        ctrl.set_delay(hk, ok(66));
+        let (d2, sw2) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
+        assert_eq!(d2, StepDecision::Failing { count: 1, threshold: 2 });
+        assert!(sw2.is_none());
+
+        // 第 3 轮再失败：最近 3 轮内 2 次失败 → 达到阈值，切走
+        ctrl.set_delay(hk, err());
+        let (d3, sw3) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
+        assert_eq!(d3, StepDecision::TriggerSwitch);
+        let Some(SwitchReport::Switched { from, to, .. }) = sw3 else {
+            panic!("窗口内 2 次失败应触发切换");
+        };
+        assert_eq!(from, hk);
+        assert_eq!(to, jp);
+        assert_eq!(ctrl.selects(), vec![jp.to_string()]);
+        assert_eq!(state.fail_count(), 0);
+        assert_eq!(state.degraded(), None);
+    }
+
+    #[test]
+    fn isolated_single_failure_never_triggers_when_window_keeps_it_alone() {
+        let hk = "🇭🇰 香港 01";
+        let ctrl = FakeController::with_delays(
+            hk,
+            sample_members(),
+            &[(hk, ok(50)), ("🇸🇬 新加坡 01", ok(80)), ("🇯🇵 日本 01", ok(40))],
+        );
+        let mut state = MonitorState::default();
+        let regions = default_regions();
+        // 每 3 轮才失败 1 次：窗口内永远只有 1 次失败，不触发切换（避免偶发抖动误切）
+        for cycle in 0..3 {
+            ctrl.set_delay(hk, err());
+            let (d, _) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
+            assert_eq!(d, StepDecision::Failing { count: 1, threshold: 2 }, "cycle={cycle}");
+            ctrl.set_delay(hk, ok(50));
+            for _ in 0..2 {
+                let (d, _) = engine_round(&ctrl, &mut state, true, 2, true, &regions);
+                assert!(matches!(d, StepDecision::Failing { .. } | StepDecision::Healthy));
+            }
+        }
         assert!(ctrl.selects().is_empty());
         assert_eq!(ctrl.current_node(), hk);
     }
@@ -982,6 +1145,8 @@ mod tests {
             port_reachable: true,
             pool_exhausted: state.pool_exhausted(),
             notice: state.notice_text(),
+            degraded: state.degraded(),
+            non_concrete: None,
             auto_switch: true,
         });
         assert_eq!(status, STATUS_POOL_UNAVAILABLE);
@@ -1158,6 +1323,8 @@ mod tests {
             port_reachable: true,
             pool_exhausted: state.pool_exhausted(),
             notice: state.notice_text(),
+            degraded: state.degraded(),
+            non_concrete: None,
             auto_switch: false,
         });
         assert_eq!(status, STATUS_PAUSED);
@@ -1244,6 +1411,7 @@ mod tests {
             current: None,
             delay_ok: false,
             fail_threshold: 2,
+            fail_window: 3,
         });
         assert_eq!(decision, StepDecision::Skip);
         assert_eq!(state.fail_count(), 0);
@@ -1464,6 +1632,8 @@ mod tests {
             port_reachable: true,
             pool_exhausted: false,
             notice: Some("已切到 X"),
+            degraded: None,
+            non_concrete: None,
             auto_switch: true,
         };
         // Clash 未运行压过一切
@@ -1473,6 +1643,8 @@ mod tests {
                 port_reachable: false,
                 pool_exhausted: true,
                 notice: Some("已切到 X"),
+                degraded: None,
+                non_concrete: None,
                 auto_switch: false,
             }),
             STATUS_CLASH_NOT_RUNNING
@@ -1484,6 +1656,8 @@ mod tests {
                 port_reachable: false,
                 pool_exhausted: true,
                 notice: Some("已切到 X"),
+                degraded: None,
+                non_concrete: None,
                 auto_switch: true,
             }),
             STATUS_OPEN_CONTROLLER
@@ -1496,7 +1670,7 @@ mod tests {
             }),
             STATUS_POOL_UNAVAILABLE
         );
-        // 短暂提示压过监控中/已暂停
+        // 短暂提示压过监控中/已暂停，也压过降级/非具体节点
         assert_eq!(resolve_status(&base), "已切到 X");
         assert_eq!(
             resolve_status(&StatusInputs {
@@ -1505,6 +1679,56 @@ mod tests {
                 ..base
             }),
             "切换失败：HTTP 状态码 500"
+        );
+        assert_eq!(
+            resolve_status(&StatusInputs {
+                degraded: Some(DegradedStatus {
+                    count: 1,
+                    threshold: 2
+                }),
+                ..base
+            }),
+            "已切到 X"
+        );
+        // 降级（节点异常）压过非具体节点与监控中；自动切换暂停时显示已暂停
+        let degraded = DegradedStatus {
+            count: 1,
+            threshold: 2,
+        };
+        assert_eq!(
+            resolve_status(&StatusInputs {
+                notice: None,
+                degraded: Some(degraded),
+                non_concrete: Some("自动选择"),
+                ..base
+            }),
+            "节点异常（1/2）"
+        );
+        assert_eq!(
+            resolve_status(&StatusInputs {
+                notice: None,
+                degraded: Some(degraded),
+                auto_switch: false,
+                ..base
+            }),
+            STATUS_PAUSED
+        );
+        // 非具体节点提示：DIRECT 明确提示未走代理，子组说明不参与自动切换
+        assert_eq!(
+            resolve_status(&StatusInputs {
+                notice: None,
+                non_concrete: Some("DIRECT"),
+                ..base
+            }),
+            "当前为直连（未使用代理）"
+        );
+        assert_eq!(
+            resolve_status(&StatusInputs {
+                notice: None,
+                non_concrete: Some("自动选择"),
+                ..base
+            }),
+            "当前为「自动选择」，不参与自动切换"
         );
         // 常态：监控中 / 已暂停
         assert_eq!(
@@ -1558,6 +1782,8 @@ mod tests {
             port_reachable: true,
             pool_exhausted: state.pool_exhausted(),
             notice: state.notice_text(),
+            degraded: state.degraded(),
+            non_concrete: None,
             auto_switch: true,
         });
         assert_eq!(status, STATUS_MONITORING);
@@ -1595,6 +1821,8 @@ mod tests {
             port_reachable: true,
             pool_exhausted: state.pool_exhausted(),
             notice: state.notice_text(),
+            degraded: state.degraded(),
+            non_concrete: None,
             auto_switch: true,
         });
         assert_eq!(status, "切换失败：HTTP 状态码 500");

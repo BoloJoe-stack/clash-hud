@@ -25,6 +25,8 @@ pub use crate::monitor::{STATUS_CLASH_NOT_RUNNING, STATUS_OPEN_CONTROLLER};
 
 /// 点击「Clash」启动后、等待控制端口期间的过渡状态文字。
 pub const STATUS_CLASH_STARTING: &str = "正在启动 Clash Verge…";
+/// 当前节点达到失败阈值、候选池测速与切换进行中的状态文字。
+pub const STATUS_SWITCHING: &str = "当前节点不可用，正在切换…";
 /// 系统代理写注册表失败时的状态行前缀（后接可读原因；下一轮或下次刷新后恢复常态）。
 pub const STATUS_PROXY_ERROR_PREFIX: &str = "系统代理设置失败：";
 /// 启动 Clash Verge 失败时的状态行前缀。
@@ -49,6 +51,8 @@ pub struct WorkerState {
     last_error: Option<String>,
     last_system_proxy: Option<bool>,
     last_clash_running: Option<bool>,
+    /// 当前选中的非具体节点名（子组 / DIRECT），用于状态行提示；具体节点或无数据为 `None`。
+    non_concrete_node: Option<String>,
     /// 自动切换状态机（失败计数、基准节点、候选池耗尽/短暂提示）。
     pub monitor: MonitorState,
 }
@@ -177,6 +181,8 @@ where
                         port_reachable: snap.port_reachable,
                         pool_exhausted: state.monitor.pool_exhausted(),
                         notice: state.monitor.notice_text(),
+                        degraded: state.monitor.degraded(),
+                        non_concrete: state.non_concrete_node.as_deref(),
                         auto_switch: new_value,
                     });
                     shared.update_snapshot(|s| {
@@ -262,6 +268,8 @@ where
                         port_reachable: s.port_reachable,
                         pool_exhausted: false,
                         notice: None,
+                        degraded: None,
+                        non_concrete: None,
                         auto_switch: s.auto_switch,
                     });
                 }
@@ -404,6 +412,7 @@ fn reset_round_state(state: &mut WorkerState) {
     state.last_node = None;
     state.last_delay_ok = None;
     state.last_error = None;
+    state.non_concrete_node = None;
     state.monitor.reset();
 }
 
@@ -532,6 +541,8 @@ where
         port_reachable: false,
         pool_exhausted: false,
         notice: None,
+        degraded: None,
+        non_concrete: None,
         auto_switch: shared.snapshot().auto_switch,
     });
     shared.update_snapshot(|s| {
@@ -687,6 +698,12 @@ where
             } = probe;
 
             // 自动切换状态机：具体节点才参与判定；非具体节点（子组/DIRECT/空）传 None → 跳过。
+            // 非具体节点记下名字，供状态行提示「当前为直连（未使用代理）」/「不参与自动切换」。
+            state.non_concrete_node = if concrete || node_name == "--" {
+                None
+            } else {
+                Some(node_name.clone())
+            };
             let delay_ok = concrete && delay_error.is_none() && delay_ms.is_some();
             let prev_fail = state.monitor.fail_count();
             let prev_baseline = state.monitor.baseline().map(str::to_string);
@@ -695,6 +712,7 @@ where
                 current: if concrete { Some(node_name.as_str()) } else { None },
                 delay_ok,
                 fail_threshold: cfg.fail_threshold.max(1),
+                fail_window: cfg.fail_window.max(1),
             });
 
             // 外部手动切换（本轮 now 与上轮基准不同）：以新节点为基准、计数清零（不回切）
@@ -718,24 +736,34 @@ where
                 StepDecision::Healthy => {
                     if prev_fail > 0 {
                         log::info(&format!(
-                            "节点 {node_name} 延迟恢复正常，失败计数清零（此前连续失败 {prev_fail} 次）"
+                            "节点 {node_name} 延迟已稳定，最近窗口内失败清零（此前窗口内失败 {prev_fail} 次）"
                         ));
                     }
                 }
                 StepDecision::Failing { count, threshold } => {
-                    if *count > 1 {
+                    if delay_error.is_some() && *count > 1 {
                         log::warn(&format!(
-                            "节点 {node_name} 连续失败 {count}/{threshold} 次"
+                            "节点 {node_name} 最近 {} 轮内失败 {count}/{threshold} 次（未达切换阈值）",
+                            state.monitor.fail_window()
+                        ));
+                    } else if delay_error.is_none() && state.last_delay_ok == Some(false) {
+                        log::info(&format!(
+                            "节点 {node_name} 本轮测速成功，但最近窗口内仍有 {count}/{threshold} 次失败，继续观察"
                         ));
                     }
                 }
                 StepDecision::TriggerSwitch => {
                     log::warn(&format!(
-                        "节点 {node_name} 连续失败达到阈值 {}，开始测候选池并自动切换",
+                        "节点 {node_name} 最近 {} 轮内失败达到阈值 {}，开始测候选池并自动切换",
+                        state.monitor.fail_window(),
                         cfg.fail_threshold.max(1)
                     ));
-                    // 切换期间置 switching=true（UI 可据此显示切换态）；候选测速受超时与有界并发约束。
-                    shared.update_snapshot(|s| s.switching = true);
+                    // 切换期间置 switching=true 并立即把状态行改成「正在切换」（候选测速可能持续数秒到十几秒）；
+                    // 候选测速受超时与有界并发约束。
+                    shared.update_snapshot(|s| {
+                        s.switching = true;
+                        s.status = STATUS_SWITCHING.to_string();
+                    });
                     let controller = MihomoController::new(client.clone(), &cfg);
                     let report =
                         monitor::run_switch(&controller, &cfg.regions, DEFAULT_SWITCH_WORKERS);
@@ -807,6 +835,8 @@ where
                 port_reachable: true,
                 pool_exhausted: state.monitor.pool_exhausted(),
                 notice: state.monitor.notice_text(),
+                degraded: state.monitor.degraded(),
+                non_concrete: state.non_concrete_node.as_deref(),
                 auto_switch: cfg.auto_switch,
             });
             let node_for_snap = node_name.clone();
@@ -841,6 +871,7 @@ where
             state.last_error = Some(error_text.clone());
             state.last_node = None;
             state.last_delay_ok = None;
+            state.non_concrete_node = None;
 
             shared.update_snapshot(|s| {
                 s.clash_running = true;
@@ -1046,7 +1077,7 @@ mod tests {
         let snap = shared.snapshot();
         assert_eq!(snap.node_name, "自动选择");
         assert_eq!(snap.delay_ms, None);
-        assert_eq!(snap.status, STATUS_MONITORING);
+        assert_eq!(snap.status, "当前为「自动选择」，不参与自动切换");
         assert!(snap.port_reachable);
         // 不应发起 delay 请求
         assert!(server.requests().iter().all(|r| !r.target.contains("/delay")));
@@ -1064,12 +1095,12 @@ mod tests {
         let snap = shared.snapshot();
         assert_eq!(snap.node_name, "DIRECT");
         assert_eq!(snap.delay_ms, None);
-        assert_eq!(snap.status, STATUS_MONITORING);
+        assert_eq!(snap.status, "当前为直连（未使用代理）");
         assert!(server.requests().iter().all(|r| !r.target.contains("/delay")));
     }
 
     #[test]
-    fn round_delay_failure_keeps_node_and_status() {
+    fn round_delay_failure_shows_degraded_status_after_first_failure() {
         let server = routing_server(
             "🇭🇰 香港 01",
             Some("Trojan"),
@@ -1086,7 +1117,7 @@ mod tests {
         let snap = shared.snapshot();
         assert_eq!(snap.node_name, "🇭🇰 香港 01");
         assert_eq!(snap.delay_ms, None);
-        assert_eq!(snap.status, STATUS_MONITORING);
+        assert_eq!(snap.status, "节点异常（1/2）");
         assert!(snap.port_reachable);
     }
 
@@ -1853,13 +1884,13 @@ mod tests {
         let shared = shared_with_config(|_| {}, &mock.base_url());
         let mut state = WorkerState::default();
 
-        // 第 1 次失败：不切
+        // 第 1 次失败：不切，但状态行立刻显示降级
         let o1 = run_round_running(&shared, &mut state);
         assert!(o1.reachable);
         assert_eq!(o1.node_name, hk);
         assert_eq!(o1.delay_ms, None);
         let snap = shared.snapshot();
-        assert_eq!(snap.status, STATUS_MONITORING);
+        assert_eq!(snap.status, "节点异常（1/2）");
         assert!(snap.auto_switch);
         assert_eq!(state.monitor.fail_count(), 1);
         assert!(mock.selects().is_empty());
@@ -1927,22 +1958,22 @@ mod tests {
         let _ = run_round_running(&shared, &mut state);
         assert_eq!(state.monitor.fail_count(), 1);
 
-        // 第 2 次失败触发切换，但候选全挂：不切、保持当前节点、状态「候选池全部不可用」
+        // 第 2 次失败触发切换，但候选全挂：不切、保持当前节点、状态提示候选池不可用
         let o2 = run_round_running(&shared, &mut state);
         assert!(o2.reachable);
         assert_eq!(o2.node_name, hk);
         assert_eq!(o2.delay_ms, None);
         let snap = shared.snapshot();
         assert_eq!(snap.node_name, hk);
-        assert_eq!(snap.status, "候选池全部不可用");
+        assert_eq!(snap.status, monitor::STATUS_POOL_UNAVAILABLE);
         assert!(mock.selects().is_empty());
         assert_eq!(mock.current(), hk);
         assert!(state.monitor.pool_exhausted());
         assert_eq!(state.monitor.fail_count(), 0);
 
-        // 下一轮当前节点仍失败 1 次：状态维持「候选池全部不可用」，不切
+        // 下一轮当前节点仍失败 1 次：状态维持「当前节点不可用，候选池全部不可用」，不切
         let _ = run_round_running(&shared, &mut state);
-        assert_eq!(shared.snapshot().status, "候选池全部不可用");
+        assert_eq!(shared.snapshot().status, monitor::STATUS_POOL_UNAVAILABLE);
         assert!(mock.selects().is_empty());
         assert_eq!(mock.current(), hk);
 
