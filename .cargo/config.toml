@@ -1,0 +1,5 @@
+# 静态链接 CRT：exe 不再依赖 VCRUNTIME140.dll / 系统 UCRT，干净机器下载即用。
+# ⚠️ 别删：删了会重新导入 VCRUNTIME140.dll（干净 Windows 报"丢失 VCRUNTIME140.dll"）。
+# 验法：objdump -p target/release/clash-hud.exe | grep VCRUNTIME140（不得出现）。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
