@@ -60,7 +60,7 @@
 - 关闭行为：× ＝ 隐藏到托盘；只有托盘「退出」才结束进程；退出时保存窗口位置与自动切换开关状态。
 
 ### 与 mihomo 的接口（已实测可用）
-- Clash Verge 需打开 `enable_external_controller`，mihomo 在 `127.0.0.1:9097` 提供 REST API，鉴权头 `Authorization: Bearer <secret>`（默认 `set-your-secret`）。
+- Clash Verge 需打开 `enable_external_controller`，mihomo 在 `127.0.0.1:9097` 提供 REST API，鉴权头 `Authorization: Bearer <secret>`（`secret` 默认留空，启动时自动从 Clash Verge 本地配置读取）。
 - 用到的端点：
   - `GET /proxies` → 全量代理/组信息（用于判断组内成员类型，识别真节点 vs 子组）
   - `GET /proxies/{group}` → 组信息，`now` 字段即当前选中；`all` 是成员列表
@@ -91,7 +91,7 @@
 ### 配置文件（`%APPDATA%\clash-hud\config.json`）
 字段（全部有默认值，未知字段保留）：
 - `controller_url`: `http://127.0.0.1:9097`
-- `secret`: `set-your-secret`
+- `secret`: 空（启动时自动从 Clash Verge 本地配置读取）
 - `group`: `节点选择`
 - `interval_seconds`: 30
 - `timeout_ms`: 5000
