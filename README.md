@@ -4,6 +4,21 @@ Windows 桌面挂件：监控 Clash Verge（mihomo）「节点选择」组当前
 
 - 完整规格与设计决策：[docs/SPEC.md](docs/SPEC.md)
 
+## 快速开始（下载即用）
+
+1. **下载运行**：从 [Releases](https://github.com/BoloJoe-stack/clash-hud/releases/latest) 下载 `clash-hud.exe` 双击运行（或下载 zip 解压）。首次运行若 Windows 弹出「Windows 已保护你的电脑」（exe 未签名，SmartScreen 提示），点**更多信息 → 仍要运行**。单文件、无需安装任何运行库。
+2. **在 Clash Verge 里打开外部控制**：Clash Verge → 设置 → 打开「外部控制」（external-controller，默认 `127.0.0.1:9097`）。没打开时挂件状态行会显示「请在 Clash Verge 打开外部控制（127.0.0.1:9097）」，打开后自动恢复，不用重启挂件。
+3. **其余一般不用手配**：挂件启动时会自动探测并填入（只填留空或默认值的项，你改过的不会被覆盖）：
+   - 控制端口 / secret / 混合端口：读 Clash Verge 本地配置 `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml`（老版本 `%APPDATA%\clash-verge\`）顶层 `external-controller` / `secret` / `mixed-port`；
+   - `clash-verge.exe` 路径：取正在运行的 Clash Verge 进程路径，其次试常见安装目录（`%LOCALAPPDATA%\Programs\Clash Verge\`、`C:\Program Files\Clash Verge\` 等）；
+   - 策略组：配置的 `group` 不存在时自动改用 `/proxies` 里的第一个 Selector 组（优先名含「节点选择」/「选择」/`Proxy`/`select`）。
+4. **只有自动探测不到的才需要手填** `%APPDATA%\clash-hud\config.json`（改完重启挂件）：
+   - 状态行显示「密钥不匹配：请在配置填 secret」→ 把 Clash Verge「设置 → 外部控制」里的密钥填到 `secret`；
+   - 点「Clash」开关提示「未找到 clash-verge.exe…」→ 把 `clash_exe_path` 填成 `clash-verge.exe` 的完整路径；
+   - 想监控/切换别的策略组 → 把 `group` 填成你的组名（默认「节点选择」）。
+
+自动读取的 secret 只写在本机配置/内存里，不会进日志；发布的 exe 与仓库不含任何密钥。
+
 ## 功能
 
 - **第一行**：当前节点名（超长截断省略）+ 最近一次延迟（毫秒；无数据显示 `--`）。
@@ -15,13 +30,13 @@ Windows 桌面挂件：监控 Clash Verge（mihomo）「节点选择」组当前
 
 ## 前置操作
 
-挂件通过 mihomo 的 REST API（external-controller）读取节点、测延迟和切换节点，需先让外部控制端口可访问：
+挂件通过 mihomo 的 REST API（external-controller）读取节点、测延迟和切换节点，所以需要 Clash Verge 的外部控制端口可访问：
 
 1. 打开 Clash Verge → 设置 → 打开「外部控制」（`enable_external_controller`），使 `127.0.0.1:9097` 可访问。
-2. 确认控制端口的 secret（Clash Verge 的外部控制密钥，当前默认 `set-your-secret`）。若修改过 secret，需同步写入 `config.json` 的 `secret` 字段。
+2. secret 默认由挂件启动时**自动从 Clash Verge 的本地配置读取**，一般不用手填；读不到或修改过密钥时，把 Clash Verge 里的外部控制密钥写入 `%APPDATA%\clash-hud\config.json` 的 `secret` 字段并重启挂件。
 3. 重启 clash-hud 使配置生效。
 
-未打开外部控制时，挂件状态行显示「请在 Clash Verge 打开外部控制（127.0.0.1:9097）」，后台每轮自动重试连接，打开后无需重启挂件即可恢复监控。
+未打开外部控制时，挂件状态行显示「请在 Clash Verge 打开外部控制（127.0.0.1:9097）」，后台每轮自动重试连接，打开后无需重启挂件即可恢复监控。密钥不对（HTTP 401）时状态行显示「密钥不匹配：请在配置填 secret」。
 
 ## 配置
 
@@ -30,7 +45,7 @@ Windows 桌面挂件：监控 Clash Verge（mihomo）「节点选择」组当前
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `controller_url` | `http://127.0.0.1:9097` | mihomo 外部控制地址（需以 `http://` 开头） |
-| `secret` | `set-your-secret` | 外部控制鉴权密钥（`Authorization: Bearer <secret>`）；留空表示不发送鉴权头 |
+| `secret` | （空） | 外部控制鉴权密钥（`Authorization: Bearer <secret>`）。留空 = 启动时自动从 Clash Verge 本地配置读取；读不到则不发送鉴权头 |
 | `group` | `节点选择` | 监控与切换的策略组名 |
 | `interval_seconds` | `30` | 每轮检测间隔（秒，≥1） |
 | `timeout_ms` | `5000` | 单次请求/延迟测试超时（毫秒，≥1） |
@@ -39,7 +54,7 @@ Windows 桌面挂件：监控 Clash Verge（mihomo）「节点选择」组当前
 | `test_url` | `http://cp.cloudflare.com/generate_204` | 延迟测试 URL |
 | `regions` | `["HK","SG","TW","JP","US","KR"]` | 候选池地区白名单（地区代码，见下表）；空白名单不命中任何节点 |
 | `proxy_port` | `7897` | 系统代理端口，写入 `ProxyServer=127.0.0.1:<proxy_port>`（1–65535） |
-| `clash_exe_path` | `D:\clash-verge\Clash Verge\clash-verge.exe` | Clash Verge 主程序路径（「Clash」开关启动时使用） |
+| `clash_exe_path` | （空） | Clash Verge 主程序路径（「Clash」开关启动时使用）。留空 = 自动探测（运行中的进程路径 / 常见安装目录；点开关时也会再探测一次） |
 | `auto_switch` | `true` | 自动切换开关；首次启动默认开，之后保存用户最后一次选择 |
 | `window_pos` | `{"x": …, "y": …}` | 窗口位置（物理像素，屏幕坐标）；首次启动默认在工作区右上角（距右边缘一个窗口宽+24 DIP、距上边缘 24 DIP） |
 

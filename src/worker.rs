@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub use crate::monitor::{STATUS_CLASH_NOT_RUNNING, STATUS_OPEN_CONTROLLER};
+pub use crate::monitor::{STATUS_BAD_SECRET, STATUS_CLASH_NOT_RUNNING, STATUS_OPEN_CONTROLLER};
 
 /// 点击「Clash」启动后、等待控制端口期间的过渡状态文字。
 pub const STATUS_CLASH_STARTING: &str = "正在启动 Clash Verge…";
@@ -53,6 +53,8 @@ pub struct WorkerState {
     last_clash_running: Option<bool>,
     /// 当前选中的非具体节点名（子组 / DIRECT），用于状态行提示；具体节点或无数据为 `None`。
     non_concrete_node: Option<String>,
+    /// 上次实际使用的策略组（配置的 `group` 不存在、自动改用别的组时记下来：只打一次日志）。
+    last_group: Option<String>,
     /// 自动切换状态机（失败计数、基准节点、候选池耗尽/短暂提示）。
     pub monitor: MonitorState,
 }
@@ -73,6 +75,8 @@ struct Probe {
     delay_error: Option<String>,
     /// 当前节点是否为具体节点（子组/DIRECT/空为 false）。
     concrete: bool,
+    /// 本轮实际使用的策略组（配置的 group 存在就是它；不存在则自动选中的替代组）。
+    group: String,
 }
 
 /// 启动后台工作线程。主线程退出前发 `Command::Exit` 并 `join` 该句柄。
@@ -124,11 +128,33 @@ where
                             refresh = true;
                         }
                     } else {
-                        let exe_path = shared
+                        let mut exe_path = shared
                             .config
                             .lock()
                             .map(|cfg| cfg.clash_exe_path.clone())
                             .unwrap_or_default();
+                        if exe_path.trim().is_empty() {
+                            if let Some(found) = crate::autodetect::detect_clash_exe_path() {
+                                log::info(&format!("自动探测到 Clash Verge 路径：{found}"));
+                                exe_path = found.clone();
+                                if let Ok(mut cfg) = shared.config.lock() {
+                                    cfg.clash_exe_path = found;
+                                }
+                            }
+                        }
+                        if exe_path.trim().is_empty() {
+                            let message = format!(
+                                "{STATUS_CLASH_START_ERROR_PREFIX}未找到 clash-verge.exe，请在 config.json 填写 clash_exe_path"
+                            );
+                            log::error(&message);
+                            let proxy = sysproxy::is_enabled();
+                            shared.update_snapshot(|s| {
+                                s.clash_running = clash_proc::is_running();
+                                s.system_proxy = proxy;
+                                s.status = message.clone();
+                            });
+                            continue;
+                        }
                         let outcome = start_clash_and_wait(&shared, &exe_path, || {
                             shared.poll_command()
                         });
@@ -695,7 +721,17 @@ where
                 mut delay_ms,
                 delay_error,
                 concrete,
+                group,
             } = probe;
+
+            // 配置的 group 不存在、自动改用了别的 Selector 组：只记一次日志
+            if group != cfg.group && state.last_group.as_deref() != Some(group.as_str()) {
+                log::info(&format!(
+                    "策略组「{}」不存在，自动改用「{}」",
+                    cfg.group, group
+                ));
+                state.last_group = Some(group.clone());
+            }
 
             // 自动切换状态机：具体节点才参与判定；非具体节点（子组/DIRECT/空）传 None → 跳过。
             // 非具体节点记下名字，供状态行提示「当前为直连（未使用代理）」/「不参与自动切换」。
@@ -764,7 +800,9 @@ where
                         s.switching = true;
                         s.status = STATUS_SWITCHING.to_string();
                     });
-                    let controller = MihomoController::new(client.clone(), &cfg);
+                    let mut switch_cfg = cfg.clone();
+                    switch_cfg.group = group.clone();
+                    let controller = MihomoController::new(client.clone(), &switch_cfg);
                     let report =
                         monitor::run_switch(&controller, &cfg.regions, DEFAULT_SWITCH_WORKERS);
                     match report {
@@ -873,6 +911,12 @@ where
             state.last_delay_ok = None;
             state.non_concrete_node = None;
 
+            // 401 = secret 不匹配：给出可照做的提示（不是「打开外部控制」）
+            let hint = if matches!(err, MihomoError::Unauthorized) {
+                STATUS_BAD_SECRET
+            } else {
+                STATUS_OPEN_CONTROLLER
+            };
             shared.update_snapshot(|s| {
                 s.clash_running = true;
                 s.node_name = "--".to_string();
@@ -881,7 +925,7 @@ where
                 s.switching = false;
                 s.system_proxy = system_proxy;
                 s.auto_switch = cfg.auto_switch;
-                s.status = STATUS_OPEN_CONTROLLER.to_string();
+                s.status = hint.to_string();
             });
 
             RoundOutcome {
@@ -894,10 +938,49 @@ where
     }
 }
 
+/// 配置的策略组不存在时挑一个替代的 Selector 组：
+/// 优先名含「节点选择」→ 名含「选择」→ 恰为 `Proxy` → 名含 `select` → 第一个非 GLOBAL 的 Selector。
+/// 没有任何 Selector 组时返回原配置名（后续请求按原错误暴露）。
+pub(crate) fn pick_group(
+    proxies: &std::collections::HashMap<String, mihomo::ProxyInfo>,
+    configured: &str,
+) -> String {
+    if proxies.contains_key(configured) {
+        return configured.to_string();
+    }
+    let mut selectors: Vec<&str> = proxies
+        .iter()
+        .filter(|(_, p)| p.kind.eq_ignore_ascii_case("Selector"))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    selectors.sort_unstable();
+    if let Some(n) = selectors.iter().find(|n| n.contains("节点选择")) {
+        return (*n).to_string();
+    }
+    if let Some(n) = selectors.iter().find(|n| n.contains("选择")) {
+        return (*n).to_string();
+    }
+    if let Some(n) = selectors.iter().find(|n| n.eq_ignore_ascii_case("Proxy")) {
+        return (*n).to_string();
+    }
+    if let Some(n) = selectors
+        .iter()
+        .find(|n| n.to_ascii_lowercase().contains("select"))
+    {
+        return (*n).to_string();
+    }
+    if let Some(n) = selectors.iter().find(|n| !n.eq_ignore_ascii_case("GLOBAL")) {
+        return (*n).to_string();
+    }
+    configured.to_string()
+}
+
 fn probe(client: &MihomoClient, cfg: &Config) -> Result<Probe, MihomoError> {
     // 用 /proxies 的类型表判断「now 是具体节点还是子组/DIRECT」最稳
     let proxies = client.proxies_all()?;
-    let group = client.group(&cfg.group)?;
+    // 配置的 group 不在 /proxies 里（别人的策略组名未必叫「节点选择」）→ 自动挑一个 Selector 组
+    let group_name = pick_group(&proxies, &cfg.group);
+    let group = client.group(&group_name)?;
     let now = group.now.trim().to_string();
     if now.is_empty() {
         return Ok(Probe {
@@ -905,6 +988,7 @@ fn probe(client: &MihomoClient, cfg: &Config) -> Result<Probe, MihomoError> {
             delay_ms: None,
             delay_error: None,
             concrete: false,
+            group: group_name,
         });
     }
 
@@ -917,6 +1001,7 @@ fn probe(client: &MihomoClient, cfg: &Config) -> Result<Probe, MihomoError> {
             delay_ms: None,
             delay_error: None,
             concrete: false,
+            group: group_name,
         });
     }
 
@@ -926,6 +1011,7 @@ fn probe(client: &MihomoClient, cfg: &Config) -> Result<Probe, MihomoError> {
             delay_ms: Some(ms),
             delay_error: None,
             concrete: true,
+            group: group_name,
         }),
         // secret 错误按连接失败处理（状态提示 + 下一轮重试，不参与节点失败计数）
         Err(MihomoError::Unauthorized) => Err(MihomoError::Unauthorized),
@@ -935,6 +1021,7 @@ fn probe(client: &MihomoClient, cfg: &Config) -> Result<Probe, MihomoError> {
             delay_ms: None,
             delay_error: Some(err.to_string()),
             concrete: true,
+            group: group_name,
         }),
     }
 }
@@ -1122,7 +1209,71 @@ mod tests {
     }
 
     #[test]
-    fn round_401_shows_open_controller_hint() {
+    fn configured_group_missing_falls_back_to_a_selector_group() {
+        // 别人配置里策略组不叫「节点选择」：自动改用 /proxies 里的 Selector 组
+        let server = MockServer::start(|req| {
+            if req.target == "/proxies" {
+                MockReply::json(
+                    200,
+                    r#"{"proxies":{"Proxy":{"type":"Selector","now":"🇸🇬 新加坡 01","all":["🇸🇬 新加坡 01"]},"🇸🇬 新加坡 01":{"type":"Trojan"}}}"#,
+                )
+            } else if req.target.contains("/delay?") {
+                MockReply::json(200, r#"{"delay": 42}"#)
+            } else if req.target.contains("Proxy") {
+                MockReply::json(
+                    200,
+                    r#"{"name":"Proxy","type":"Selector","now":"🇸🇬 新加坡 01","all":["🇸🇬 新加坡 01"]}"#,
+                )
+            } else {
+                MockReply::status(404)
+            }
+        });
+        let shared = shared_with(&server.base_url(), 1000); // cfg.group 仍是默认「节点选择」
+        let mut state = WorkerState::default();
+        let outcome = run_round_running(&shared, &mut state);
+        assert!(outcome.reachable, "{:?}", outcome.error);
+        assert_eq!(outcome.node_name, "🇸🇬 新加坡 01");
+        assert_eq!(outcome.delay_ms, Some(42));
+        assert_eq!(state.last_group.as_deref(), Some("Proxy"));
+    }
+
+    #[test]
+    fn pick_group_prefers_known_names_and_falls_back() {
+        use crate::mihomo::ProxyInfo;
+        use std::collections::HashMap;
+        let sel = |name: &str| ProxyInfo {
+            name: name.into(),
+            kind: "Selector".into(),
+            now: None,
+            all: vec![],
+        };
+        let mut p: HashMap<String, ProxyInfo> = HashMap::new();
+        p.insert("GLOBAL".into(), sel("GLOBAL"));
+        p.insert("节点选择".into(), sel("节点选择"));
+        assert_eq!(pick_group(&p, "不存在"), "节点选择");
+        p.remove("节点选择");
+        p.insert("Proxy".into(), sel("Proxy"));
+        assert_eq!(pick_group(&p, "不存在"), "Proxy");
+        p.remove("Proxy");
+        p.insert("🚀 代理".into(), sel("🚀 代理"));
+        assert_eq!(pick_group(&p, "不存在"), "🚀 代理");
+        assert_eq!(pick_group(&p, "🚀 代理"), "🚀 代理");
+        let mut none: HashMap<String, ProxyInfo> = HashMap::new();
+        none.insert(
+            "n".into(),
+            ProxyInfo {
+                name: "n".into(),
+                kind: "Trojan".into(),
+                now: None,
+                all: vec![],
+            },
+        );
+        assert_eq!(pick_group(&none, "节点选择"), "节点选择");
+    }
+
+    #[test]
+    fn round_401_shows_bad_secret_hint_not_open_controller() {
+        // 401 = secret 不匹配：要提示填 secret，不能误导成「打开外部控制」
         let server = MockServer::start(|_req| MockReply::status(401));
         let shared = shared_with(&server.base_url(), 1000);
         let mut state = WorkerState::default();
@@ -1134,11 +1285,9 @@ mod tests {
         assert_eq!(snap.node_name, "--");
         assert_eq!(snap.delay_ms, None);
         assert!(!snap.port_reachable);
-        assert_eq!(snap.status, STATUS_OPEN_CONTROLLER);
-        assert_eq!(
-            snap.status,
-            "请在 Clash Verge 打开外部控制（127.0.0.1:9097）"
-        );
+        assert_eq!(snap.status, STATUS_BAD_SECRET);
+        assert_eq!(snap.status, "密钥不匹配：请在配置填 secret");
+        assert_ne!(snap.status, STATUS_OPEN_CONTROLLER);
     }
 
     #[test]
@@ -1182,7 +1331,7 @@ mod tests {
 
         let first = run_round_running(&shared, &mut state);
         assert!(!first.reachable);
-        assert_eq!(shared.snapshot().status, STATUS_OPEN_CONTROLLER);
+        assert_eq!(shared.snapshot().status, STATUS_BAD_SECRET);
 
         failing.store(false, Ordering::Relaxed);
         let second = run_round_running(&shared, &mut state);

@@ -18,12 +18,15 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use windows::core::{w, BOOL, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
@@ -92,6 +95,35 @@ pub fn pids() -> Vec<u32> {
             Vec::new()
         }
     }
+}
+
+/// 正在运行的 `clash-verge.exe` 的完整映像路径（自动探测 `clash_exe_path` 用）。
+/// 未运行或取不到（权限等）返回 `None`。
+pub fn running_exe_path() -> Option<String> {
+    for pid in pids() {
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                continue;
+            };
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            if ok && len > 0 {
+                let path = String::from_utf16_lossy(&buf[..len as usize]);
+                if !path.is_empty() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 从 `(pid, 映像名)` 列表里按映像名过滤（大小写不敏感，精确匹配文件名）。

@@ -36,8 +36,10 @@ pub const STATUS_SWITCHED_PREFIX: &str = "已切到 ";
 pub const STATUS_SWITCH_FAILED_PREFIX: &str = "切换失败：";
 /// Clash Verge 主程序未运行时的状态文字（最高优先级）。
 pub const STATUS_CLASH_NOT_RUNNING: &str = "Clash 未运行";
-/// 控制端口不可达 / 401 / 超时 / HTTP 错误时的状态提示（下一轮自动重试）。
+/// 控制端口不可达 / 超时 / 其它 HTTP 错误时的状态提示（下一轮自动重试）。
 pub const STATUS_OPEN_CONTROLLER: &str = "请在 Clash Verge 打开外部控制（127.0.0.1:9097）";
+/// secret 不匹配（HTTP 401）时的状态提示（自动探测读不到密钥时让用户知道该填哪一项）。
+pub const STATUS_BAD_SECRET: &str = "密钥不匹配：请在配置填 secret";
 
 /// 「已切到 X」等短暂提示保留的轮数（含设置当轮在内共显示约 2 个周期）。
 pub const NOTICE_ROUNDS: u8 = 2;

@@ -63,7 +63,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             controller_url: "http://127.0.0.1:9097".to_string(),
-            secret: "set-your-secret".to_string(),
+            secret: String::new(),
             group: "节点选择".to_string(),
             interval_seconds: 30,
             timeout_ms: 5000,
@@ -79,7 +79,7 @@ impl Default for Config {
                 "KR".to_string(),
             ],
             proxy_port: 7897,
-            clash_exe_path: r"D:\clash-verge\Clash Verge\clash-verge.exe".to_string(),
+            clash_exe_path: String::new(),
             auto_switch: true,
             window_pos: WindowPos::default(),
             extra: Map::new(),
@@ -441,7 +441,7 @@ mod tests {
     fn defaults_match_spec() {
         let cfg = Config::default();
         assert_eq!(cfg.controller_url, "http://127.0.0.1:9097");
-        assert_eq!(cfg.secret, "set-your-secret");
+        assert_eq!(cfg.secret, "");
         assert_eq!(cfg.group, "节点选择");
         assert_eq!(cfg.interval_seconds, 30);
         assert_eq!(cfg.timeout_ms, 5000);
@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(cfg.test_url, "http://cp.cloudflare.com/generate_204");
         assert_eq!(cfg.regions, vec!["HK", "SG", "TW", "JP", "US", "KR"]);
         assert_eq!(cfg.proxy_port, 7897);
-        assert_eq!(cfg.clash_exe_path, r"D:\clash-verge\Clash Verge\clash-verge.exe");
+        assert_eq!(cfg.clash_exe_path, "");
         assert!(cfg.auto_switch);
         assert!(cfg.extra.is_empty());
     }
@@ -507,14 +507,14 @@ mod tests {
         assert!(!cfg.auto_switch);
         // 缺失字段取默认值
         assert_eq!(cfg.controller_url, "http://127.0.0.1:9097");
-        assert_eq!(cfg.secret, "set-your-secret");
+        assert_eq!(cfg.secret, "");
         assert_eq!(cfg.group, "节点选择");
         assert_eq!(cfg.timeout_ms, 5000);
         assert_eq!(cfg.fail_threshold, 2);
         assert_eq!(cfg.fail_window, 3);
         assert_eq!(cfg.test_url, "http://cp.cloudflare.com/generate_204");
         assert_eq!(cfg.proxy_port, 7897);
-        assert_eq!(cfg.clash_exe_path, r"D:\clash-verge\Clash Verge\clash-verge.exe");
+        assert_eq!(cfg.clash_exe_path, "");
         assert_eq!(cfg.window_pos, fallback);
 
         // 写回后是完整配置

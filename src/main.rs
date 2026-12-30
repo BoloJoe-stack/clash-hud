@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
+mod autodetect;
 mod clash_proc;
 mod config;
 mod log;
@@ -71,7 +72,14 @@ fn main() {
         log::info(&format!("已写入配置文件 {}", path.display()));
     }
 
-    let shared = AppShared::new(outcome.config, path);
+    // 首次使用尽量免手填：从 Clash Verge 本地配置自动读取 controller/secret/mixed-port，
+    // 并探测 clash-verge.exe 路径；只填空值/仍是默认值的项（用户显式改过的不覆盖）。
+    let mut config = outcome.config;
+    for note in autodetect::apply(&mut config) {
+        log::info(&format!("自动探测：{note}"));
+    }
+
+    let shared = AppShared::new(config, path);
 
     // 初始快照如实反映 Clash Verge 是否在运行（只读进程枚举，不拉起 Clash）；
     // 工作线程随后每轮继续刷新。
